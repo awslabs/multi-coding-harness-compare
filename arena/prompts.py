@@ -240,8 +240,7 @@ def repair_tests_prompt(task: dict, approved_review: dict | None,
 
 def fix_tests_prompt(task: dict, approved_review: dict | None,
                      failing_checks: list[dict], locked_paths: list[str],
-                     round_k: int, total_rounds: int,
-                     budget_remaining_seconds: int) -> str:
+                     round_k: int, total_rounds: int) -> str:
     """Generate a fix-implementation turn prompt (verified checks have failures).
 
     The test files are locked.  The harness must fix the IMPLEMENTATION only.
@@ -269,8 +268,7 @@ def fix_tests_prompt(task: dict, approved_review: dict | None,
         "The failing checks listed below are verified results from the application's "
         "isolated sandbox re-run. Fix the IMPLEMENTATION to make them pass. "
         "The test files are LOCKED — if you change or delete a locked file, the application "
-        "will restore it from the lock and record a violation. "
-        f"Remaining test budget: approximately {budget_remaining_seconds} seconds."
+        "will restore it from the lock and record a violation."
     )
     locked_block = "\n".join(f"  {p}" for p in sorted(locked_paths))
     test_specification = {

@@ -1,6 +1,6 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Acceptance tests for FIXLIST.md worker (W1–W9) and lifecycle (L1–L4) fixes.
+"""Acceptance tests for FIXLIST.md worker (W1–W9) and lifecycle (L1–L3) fixes.
 
 Each test is named after its fix ID.  The tests are derived from the binding
 specification (FIXLIST.md interfaces 1–3 and the persisted record schema) and
@@ -407,8 +407,9 @@ class TestW2TestStagesPersisted(_Base):
         self.assertGreater(len(stages), 0, "test_stages must be persisted (W2)")
         entry = stages[-1]
 
-        # Required top-level keys from interface 3
-        required = {"spec_version", "status", "budget_seconds", "used_seconds",
+        # Required top-level keys from interface 3 (budget_seconds removed,
+        # started_at and current added)
+        required = {"spec_version", "status", "started_at", "current", "used_seconds",
                     "rounds", "stop_reason"}
         for key in required:
             self.assertIn(key, entry,
@@ -436,28 +437,6 @@ class TestW2TestStagesPersisted(_Base):
         self.assertEqual(stages[-1].get("spec_version"),
                          self.comparison["spec_version"],
                          "test_stages[0].spec_version must match the comparison's spec_version (W2)")
-
-    async def test_w2_budget_seconds_set_from_config(self):
-        """test_stages[-1].budget_seconds equals config.test_active_seconds."""
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            self._record_phase_attempt(run_id, phase)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_passed_evidence())):
-            await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        run_after = self.w.store.get("run", self.run_id)
-        stages = run_after.get("test_stages", [])
-        self.assertGreater(len(stages), 0)
-        self.assertEqual(stages[-1].get("budget_seconds"), 3600,
-                         "test_stages[-1].budget_seconds must equal config.test_active_seconds (W2)")
 
     async def test_w2_stop_reason_code_in_entry(self):
         """test_stages[-1].stop_reason.code is set."""
@@ -1137,20 +1116,6 @@ class TestW9StopReasonMessages(_Base):
                 self.run_id, self.task_spec, self.baseline, self.version_dir)
         return stop_reason
 
-    async def test_w9_budget_exhausted_no_manifest_message_template(self):
-        """budget_exhausted_no_manifest message matches §10 template."""
-        stop_reason = await self._get_stop_reason_for_phase_outcome("test_budget_exhausted")
-        msg = stop_reason["message"]
-        # §10: "The {budget_seconds}-second test budget ran out during the {turn_label}
-        # before an acceptable test manifest existed. Accuracy and Tests are 0."
-        self.assertIn("3600", msg,
-                      f"Message must include budget seconds (W9 / §10): {msg}")
-        self.assertIn("Accuracy and Tests are 0", msg,
-                      f"Message must include consequence (W9 / §10): {msg}")
-        # Must NOT use the internal outcome string
-        self.assertNotIn("test_budget_exhausted", msg,
-                         f"Message must not contain internal outcome string (W9): {msg}")
-
     async def test_w9_harness_failed_no_lock_message_template(self):
         """harness_failed (no lock) message matches §10 template."""
         stop_reason = await self._get_stop_reason_for_phase_outcome("harness_failed")
@@ -1238,35 +1203,6 @@ class TestW9StopReasonMessages(_Base):
         self.assertIn("c1", msg,
                       f"rounds_exhausted message must name failing checks (W9 / §10): {msg}")
 
-    async def test_w9_budget_exhausted_with_lock_message_template(self):
-        """budget_exhausted (lock exists) message matches §10 template."""
-        call_n = [0]
-
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            call_n[0] += 1
-            self._record_phase_attempt(run_id, phase)
-            if phase == "test":
-                self._write_manifest()
-            if phase == "fix":
-                return "test_budget_exhausted"
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        self.assertEqual(stop_reason["code"], "budget_exhausted")
-        msg = stop_reason["message"]
-        # §10: "The {budget_seconds}-second test budget ran out during fix round {round_k}
-        # of {total_rounds}; ..."
-        self.assertIn("3600", msg,
-                      f"budget_exhausted (lock) message must mention budget seconds (W9 / §10): {msg}")
-        self.assertIn("fix round", msg.lower(),
-                      f"budget_exhausted (lock) message must mention 'fix round' (W9 / §10): {msg}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1365,152 +1301,6 @@ class TestL1SpecRevisedDuringTestStage(_Base):
                            "test_stages must retain the abandoned entry (L1+W2)")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# L2: Budget counts active_seconds of test-phase attempts only
-# ══════════════════════════════════════════════════════════════════════════════
-
-class TestL2BudgetAccountingTestPhasesOnly(unittest.IsolatedAsyncioTestCase):
-    """L2 (§9.2): test_active_seconds is the sum of active_seconds of attempts whose
-    phase is in _TEST_PHASES.  Review, clarify, develop phases must NOT count."""
-
-    async def test_l2_test_phase_seconds_counted(self):
-        """Attempts with phase in _TEST_PHASES contribute to the test budget."""
-        self.assertIn("test", _TEST_PHASES)
-        self.assertIn("fix", _TEST_PHASES)
-        self.assertIn("repair", _TEST_PHASES)
-
-    async def test_l2_non_test_phases_not_counted(self):
-        """Attempts with phase 'develop', 'clarify', 'review' do NOT count."""
-        temp = tempfile.mkdtemp()
-        try:
-            cfg = Config(
-                data_dir=str(Path(temp) / "data"),
-                test_active_seconds=100, test_fix_rounds=1,
-                artifact_s3_uri=None,
-            )
-            w = Worker(cfg)
-            c = w.service.create("Task")
-            comparison = w.freeze_requirements(c["id"])
-            run = w.store.detail(c["id"])["runs"][0]
-            run_id = run["id"]
-            baseline = w.config.root / "comparisons" / c["id"] / "baseline"
-            baseline.mkdir(parents=True, exist_ok=True)
-            version_dir = baseline.parent / "specifications" / str(comparison["spec_version"])
-            version_dir.mkdir(parents=True, exist_ok=True)
-            workspace = w.run_root(run) / "workspace"
-            workspace.mkdir(parents=True, exist_ok=True)
-            approved = _approved_review()
-            task_spec = {**comparison, "approved_test_review": approved}
-            fake_pl = _plan()
-
-            # Pre-load non-test-phase attempts (develop, clarify) with high seconds
-            run_data = w.store.get("run", run_id)
-            run_data["attempts"].extend([
-                {"id": "dev-1", "phase": "develop", "active_seconds": 50},
-                {"id": "clar-1", "phase": "clarify", "active_seconds": 30},
-            ])
-            w.store.update("run", run_id, attempts=run_data["attempts"])
-
-            observed_priors = []
-
-            async def fake_phase(rid, phase, ts, plan, *,
-                                 prior_active_seconds=0.0, active_budget=None, **kw):
-                observed_priors.append(prior_active_seconds)
-                if phase == "test":
-                    (workspace / MANIFEST_NAME).write_text(json.dumps(_manifest()))
-                    (workspace / "tests").mkdir(exist_ok=True)
-                    (workspace / "tests" / "test_foo.py").write_text(
-                        "def test_foo(): assert True\n")
-                r = w.store.get("run", rid)
-                if phase in _TEST_PHASES:
-                    r["attempts"].append({"id": "t-" + phase, "phase": phase,
-                                          "active_seconds": 10, "outcome": None})
-                    w.store.update("run", rid, attempts=r["attempts"])
-                return "tests_written"
-
-            w.phase = fake_phase
-
-            with patch("arena.worker.build_plan", return_value=(fake_pl, [])), \
-                 patch("arena.worker.CandidateTestRunner.run",
-                       side_effect=AsyncMock(return_value=_passed_evidence())):
-                plan, stop_reason, _ = await w.run_test_stage(
-                    run_id, task_spec, baseline, version_dir)
-
-            # The prior_active_seconds for the first test-phase call must be 0
-            # (develop/clarify phases must NOT be counted)
-            self.assertEqual(observed_priors[0], 0.0,
-                             f"prior_active_seconds at first test-phase call must be 0 (L2).\n"
-                             f"Got: {observed_priors[0]}")
-
-        finally:
-            import shutil
-            shutil.rmtree(temp, ignore_errors=True)
-
-    async def test_l2_active_budget_decreases_with_test_phase_usage(self):
-        """active_budget passed to phase decreases as test-phase active_seconds accumulate."""
-        temp = tempfile.mkdtemp()
-        try:
-            cfg = Config(
-                data_dir=str(Path(temp) / "data"),
-                test_active_seconds=100, test_fix_rounds=2,
-                artifact_s3_uri=None,
-            )
-            w = Worker(cfg)
-            c = w.service.create("Task")
-            comparison = w.freeze_requirements(c["id"])
-            run = w.store.detail(c["id"])["runs"][0]
-            run_id = run["id"]
-            baseline = w.config.root / "comparisons" / c["id"] / "baseline"
-            baseline.mkdir(parents=True, exist_ok=True)
-            version_dir = baseline.parent / "specifications" / str(comparison["spec_version"])
-            version_dir.mkdir(parents=True, exist_ok=True)
-            workspace = w.run_root(run) / "workspace"
-            workspace.mkdir(parents=True, exist_ok=True)
-            approved = _approved_review()
-            task_spec = {**comparison, "approved_test_review": approved}
-            fake_pl = _plan()
-
-            observed_budgets = []
-            verify_calls = [0]
-
-            async def fake_phase(rid, phase, ts, plan, *,
-                                 prior_active_seconds=0.0, active_budget=None, **kw):
-                if active_budget is not None:
-                    observed_budgets.append(active_budget)
-                if phase == "test":
-                    (workspace / MANIFEST_NAME).write_text(json.dumps(_manifest()))
-                    (workspace / "tests").mkdir(exist_ok=True)
-                    (workspace / "tests" / "test_foo.py").write_text(
-                        "def test_foo(): assert True\n")
-                r = w.store.get("run", rid)
-                if phase in _TEST_PHASES:
-                    r["attempts"].append({"id": "t-" + phase, "phase": phase,
-                                          "active_seconds": 20, "outcome": None})
-                    w.store.update("run", rid, attempts=r["attempts"])
-                return "tests_written"
-
-            w.phase = fake_phase
-
-            async def fake_verify(snapshot, plan, evidence_dir, *a, **kw):
-                result = (_failed_evidence() if verify_calls[0] < 2 else _passed_evidence())
-                verify_calls[0] += 1
-                return result
-
-            with patch("arena.worker.build_plan", return_value=(fake_pl, [])), \
-                 patch("arena.worker.CandidateTestRunner.run", side_effect=fake_verify):
-                await w.run_test_stage(run_id, task_spec, baseline, version_dir)
-
-            # active_budget on the second test-phase call should be less than the first
-            if len(observed_budgets) >= 2:
-                self.assertLess(
-                    observed_budgets[1], observed_budgets[0],
-                    f"active_budget must decrease with each test-phase turn (L2).\n"
-                    f"Budgets: {observed_budgets}"
-                )
-
-        finally:
-            import shutil
-            shutil.rmtree(temp, ignore_errors=True)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1519,115 +1309,7 @@ class TestL2BudgetAccountingTestPhasesOnly(unittest.IsolatedAsyncioTestCase):
 
 class TestL3RecoveryFromTestStages(_Base):
     """L3 (§9.3): After a worker restart, run_test_stage resumes from the persisted
-    test_stages entry (lock, last completed round) instead of starting over.
-    If budget is already spent, evaluate the last completed round."""
-
-    async def test_l3_budget_already_spent_at_resume_uses_last_round(self):
-        """If the budget is already spent when run_test_stage is resumed (crash recovery),
-        it must NOT dispatch any phase but evaluate the last completed round with
-        budget_exhausted (R2-1 / L3).
-
-        Pre-populates a real test_stages entry with a lock and completed write round
-        and also saves the lock bytes to disk — matching the actual post-write state."""
-        from arena.worker import _save_lock_to_disk
-
-        # Fresh worker with a small budget so the pre-charged attempt exceeds it.
-        cfg = Config(
-            data_dir=str(Path(self.temp.name) / "data2"),
-            test_active_seconds=100,  # 100 s budget; 100 s pre-charged → exhausted on entry
-            test_fix_rounds=2,
-            artifact_s3_uri=None,
-        )
-        w2 = Worker(cfg)
-        c2 = w2.service.create("Build a greeting CLI.")
-        cid2 = c2["id"]
-        comparison2 = w2.freeze_requirements(cid2)
-        run2 = w2.store.detail(cid2)["runs"][0]
-        run_id2 = run2["id"]
-        baseline2 = w2.config.root / "comparisons" / cid2 / "baseline"
-        baseline2.mkdir(parents=True, exist_ok=True)
-        version_dir2 = baseline2.parent / "specifications" / str(comparison2["spec_version"])
-        version_dir2.mkdir(parents=True, exist_ok=True)
-        workspace2 = w2.run_root(run2) / "workspace"
-        workspace2.mkdir(parents=True, exist_ok=True)
-        root2 = w2.run_root(run2)
-        approved2 = _approved_review()
-        task_spec2 = {**comparison2, "approved_test_review": approved2}
-
-        # Inject manifest and test file so load_manifest / build_plan have something to read.
-        (workspace2 / MANIFEST_NAME).write_text(json.dumps(_manifest()))
-        (workspace2 / "tests").mkdir(exist_ok=True)
-        (workspace2 / "tests" / "test_foo.py").write_text("def test_foo(): assert True\n")
-
-        # Build a real lock and persist both the store-side record and the disk file.
-        lock = create_lock(workspace2, _manifest())
-        _save_lock_to_disk(root2, lock)
-
-        lock_for_store = {
-            "files": {p: info["sha256"] for p, info in lock.get("files", {}).items()},
-            "auto_locked": lock.get("auto_locked", []),
-        }
-        pre_stage = {
-            "spec_version": comparison2["spec_version"],
-            "status": "testing",
-            "budget_seconds": 100,
-            "used_seconds": 100,
-            "rounds": [
-                {"number": 0, "kind": "write", "active_seconds": 100,
-                 "outcome": "tests_written", "validation_errors": [], "verification": None},
-            ],
-            "lock": lock_for_store,
-            "lock_violations": [],
-            "evaluated_round": None,
-            "stop_reason": None,
-            "review": None,
-        }
-        w2.store.update("run", run_id2, test_stages=[pre_stage])
-
-        # Pre-charge the budget — the write turn already consumed it in the previous session.
-        run_data2 = w2.store.get("run", run_id2)
-        run_data2["attempts"].extend([
-            {"id": "pre-test", "phase": "test", "active_seconds": 100},
-        ])
-        w2.store.update("run", run_id2, attempts=run_data2["attempts"])
-
-        phase2_calls: list = []
-
-        async def fake_phase2(run_id, phase, task_spec, plan, **kw):
-            phase2_calls.append(phase)
-            return "tests_written"
-
-        w2.phase = fake_phase2
-        fake_pl2 = _plan()
-
-        with patch("arena.worker.build_plan", return_value=(fake_pl2, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_passed_evidence())):
-            plan, stop_reason, _ = await w2.run_test_stage(
-                run_id2, task_spec2, baseline2, version_dir2)
-
-        # R2-1 / L3: with budget exhausted and a lock + completed round on disk, the worker
-        # must return budget_exhausted (not budget_exhausted_no_manifest).
-        self.assertEqual(
-            stop_reason["code"], "budget_exhausted",
-            f"When budget is spent on resume with lock + completed round, must give "
-            f"budget_exhausted (R2-1 / L3). Got: {stop_reason}",
-        )
-        # Must not have dispatched any new phase (the budget guard fires before the loop).
-        self.assertEqual(
-            phase2_calls, [],
-            f"Budget spent on resume: must not dispatch any phase (R2-1). "
-            f"Got phases: {phase2_calls}",
-        )
-        # evaluated_round must be set in the persisted stage entry.
-        run_after = w2.store.get("run", run_id2)
-        stages = run_after.get("test_stages", [])
-        self.assertGreater(len(stages), 0, "test_stages must be persisted")
-        last_stage = stages[-1]
-        self.assertIsNotNone(
-            last_stage.get("evaluated_round"),
-            f"evaluated_round must be set after budget_exhausted resume (R2-1): {last_stage}",
-        )
+    test_stages entry (lock, last completed round) instead of starting over."""
 
     async def test_l3_resumed_stage_does_not_restart_from_zero(self):
         """After restart with a test_stages entry showing a completed round,
@@ -1688,83 +1370,6 @@ class TestL3RecoveryFromTestStages(_Base):
                          f"Phase calls: {phase_calls}")
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# L4: AgentCore InvokeAgentRuntimeCommand timeout from remaining budget
-# ══════════════════════════════════════════════════════════════════════════════
-
-class TestL4AgentCoreTimeoutFromBudget(_Base):
-    """L4 (§9.2): The active_budget passed to phase() for test-stage phases must
-    equal the REMAINING test budget (budget - already_used), not the full budget
-    and not config.test_active_seconds unconditionally."""
-
-    async def test_l4_active_budget_is_remaining_budget(self):
-        """active_budget = test_active_seconds − prior_test_phase_active_seconds."""
-        # Pre-charge 1000 seconds of test-phase time
-        run_data = self.w.store.get("run", self.run_id)
-        run_data["attempts"].append(
-            {"id": "pre-test", "phase": "test", "active_seconds": 1000, "outcome": None})
-        self.w.store.update("run", self.run_id, attempts=run_data["attempts"])
-
-        observed_budget = []
-
-        async def fake_phase(run_id, phase, task_spec, plan, *,
-                             active_budget=None, prior_active_seconds=0.0, **kw):
-            if active_budget is not None:
-                observed_budget.append(active_budget)
-            self._record_phase_attempt(run_id, phase, active_seconds=10)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_passed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        # First call must see the remaining budget (3600 - 1000 = 2600), not the full 3600
-        self.assertGreater(len(observed_budget), 0, "active_budget was never passed to phase()")
-        first_budget = observed_budget[0]
-        # Must be less than the full budget (some has already been used)
-        self.assertLess(first_budget, 3600,
-                        f"active_budget must be the REMAINING budget, not the full 3600 (L4).\n"
-                        f"Got active_budget={first_budget}")
-        # Must be approximately 3600 - 1000 = 2600
-        self.assertAlmostEqual(first_budget, 2600, delta=50,
-                               msg=f"active_budget must equal remaining budget (L4).\n"
-                                   f"Expected ~2600, got {first_budget}")
-
-    async def test_l4_active_budget_not_negative(self):
-        """When budget is exhausted, active_budget must be 0 (not negative)."""
-        # Pre-charge more seconds than the budget
-        run_data = self.w.store.get("run", self.run_id)
-        run_data["attempts"].append(
-            {"id": "pre-test", "phase": "test", "active_seconds": 5000, "outcome": None})
-        self.w.store.update("run", self.run_id, attempts=run_data["attempts"])
-
-        observed_budget = []
-
-        async def fake_phase(run_id, phase, task_spec, plan, *,
-                             active_budget=None, prior_active_seconds=0.0, **kw):
-            if active_budget is not None:
-                observed_budget.append(active_budget)
-            self._record_phase_attempt(run_id, phase, active_seconds=5)
-            return "test_budget_exhausted"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_passed_evidence())):
-            await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        if observed_budget:
-            self.assertGreaterEqual(observed_budget[0], 0,
-                                    f"active_budget must not be negative (L4).\n"
-                                    f"Got: {observed_budget[0]}")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1903,42 +1508,6 @@ class TestSection916StopReasonTable(_Base):
                       f"harness_failed (lock) message must include 'scored check(s) still failed' (§10 / R2-10): {msg}")
         self.assertIn("Scored the code from", msg,
                       f"harness_failed (lock) message must include 'Scored the code from' (§10 / R2-10): {msg}")
-
-    async def test_916_budget_exhausted_no_manifest_gives_plan_none(self):
-        """budget_exhausted_no_manifest: plan=None → accuracy=0, tests=0, failed status."""
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            self._record_phase_attempt(run_id, phase)
-            return "test_budget_exhausted"
-
-        self.w.phase = fake_phase
-
-        plan, stop_reason, _ = await self.w.run_test_stage(
-            self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        self.assertIsNone(plan,
-                          "budget_exhausted_no_manifest must yield plan=None (§9.16)")
-        self.assertEqual(stop_reason["code"], "budget_exhausted_no_manifest")
-
-    async def test_916_budget_exhausted_with_lock_keeps_plan(self):
-        """budget_exhausted (lock exists): last completed round, rated scores (plan non-None)."""
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            self._record_phase_attempt(run_id, phase)
-            if phase == "test":
-                self._write_manifest()
-                return "tests_written"
-            return "test_budget_exhausted"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        self.assertIsNotNone(plan,
-                             "budget_exhausted (lock exists) must yield non-None plan (§9.16)")
-        self.assertEqual(stop_reason["code"], "budget_exhausted")
 
     async def test_916_infrastructure_error_gives_plan_none_and_incomplete_message(self):
         """infrastructure_error: plan=None → None scores → evaluated_incomplete."""
@@ -2130,206 +1699,6 @@ class TestR23InfrastructureErrorAfterLock(_Base):
         )
 
 
-# ══════════════════════════════════════════════════════════════════════════════
-# R2-1 (in-loop): Budget guard before fix turn dispatching
-# ══════════════════════════════════════════════════════════════════════════════
-
-class TestR21InLoopBudgetGuard(unittest.IsolatedAsyncioTestCase):
-    """R2-1 in-loop guard: When verification finds failures but the remaining test budget
-    is 0, the worker must stop BEFORE dispatching the fix turn.  This is the guard at
-    worker.py line 2016 — distinct from the resume-entry guard at line 1639.
-
-    The scenario: budget is fully consumed by the write turn; verification runs and
-    finds failing scored checks; the in-loop guard fires before any fix phase is called.
-    Assertions: no fix turn launched, stop code is budget_exhausted (not
-    budget_exhausted_no_manifest), plan is non-None, message matches §10 template."""
-
-    async def asyncSetUp(self):
-        self.temp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.temp.cleanup)
-        # Small budget (50 s) so the write turn can exhaust it.
-        self.cfg = Config(
-            data_dir=str(Path(self.temp.name) / "data"),
-            test_active_seconds=50,
-            test_fix_rounds=2,
-            artifact_s3_uri=None,
-        )
-        self.w = Worker(self.cfg)
-        c = self.w.service.create("Build a greeting CLI.")
-        self.cid = c["id"]
-        self.comparison = self.w.freeze_requirements(self.cid)
-        self.run = self.w.store.detail(self.cid)["runs"][0]
-        self.run_id = self.run["id"]
-
-        self.baseline = self.w.config.root / "comparisons" / self.cid / "baseline"
-        self.baseline.mkdir(parents=True, exist_ok=True)
-        self.version_dir = (
-            self.baseline.parent / "specifications"
-            / str(self.comparison["spec_version"])
-        )
-        self.version_dir.mkdir(parents=True, exist_ok=True)
-
-        self.root = self.w.run_root(self.run)
-        self.workspace = self.root / "workspace"
-        self.workspace.mkdir(parents=True, exist_ok=True)
-
-        self.approved_review = _approved_review()
-        self.task_spec = {**self.comparison, "approved_test_review": self.approved_review}
-        self.fake_plan = _plan()
-
-    def _write_manifest(self):
-        (self.workspace / MANIFEST_NAME).write_text(json.dumps(_manifest()))
-        (self.workspace / "tests").mkdir(exist_ok=True)
-        (self.workspace / "tests" / "test_foo.py").write_text("def test_foo(): assert True\n")
-
-    def _record_phase_attempt(self, run_id, phase, active_seconds=10):
-        r = self.w.store.get("run", run_id)
-        r["attempts"].append({
-            "id": "t-" + phase,
-            "phase": phase,
-            "active_seconds": active_seconds,
-            "outcome": None,
-        })
-        self.w.store.update("run", run_id, attempts=r["attempts"])
-
-    async def test_r21_inloop_guard_no_fix_turn_when_budget_exhausted(self):
-        """Write turn exhausts the budget; in-loop guard stops before the fix turn.
-
-        No fix phase is dispatched, stop code is budget_exhausted, and plan is non-None
-        (the write round's verified results are used)."""
-        phase_calls: list = []
-
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            phase_calls.append(phase)
-            # Write turn consumes the entire 50-second budget.
-            self._record_phase_attempt(run_id, phase, active_seconds=50)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        # In-loop guard must fire: NO fix turn dispatched.
-        self.assertNotIn(
-            "fix", phase_calls,
-            f"In-loop budget guard: no fix turn must be dispatched when budget is 0 "
-            f"(R2-1 in-loop). Phases called: {phase_calls}",
-        )
-
-        # Stop code must be budget_exhausted (lock exists → rated path), not
-        # budget_exhausted_no_manifest (the manifest was accepted and lock is set).
-        self.assertEqual(
-            stop_reason["code"], "budget_exhausted",
-            f"In-loop guard with lock must give 'budget_exhausted' (R2-1). "
-            f"Got: {stop_reason}",
-        )
-
-    async def test_r21_inloop_guard_plan_not_none(self):
-        """When in-loop guard fires (budget 0, lock exists), plan must be non-None."""
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            self._record_phase_attempt(run_id, phase, active_seconds=50)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        self.assertIsNotNone(
-            plan,
-            "In-loop budget guard (lock exists): plan must NOT be None — "
-            "last completed round's verified results are the evaluation (R2-1).",
-        )
-
-    async def test_r21_inloop_guard_message_matches_section10_template(self):
-        """budget_exhausted (in-loop guard) message matches §10 template."""
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            self._record_phase_attempt(run_id, phase, active_seconds=50)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        self.assertEqual(stop_reason["code"], "budget_exhausted")
-        msg = stop_reason.get("message", "")
-
-        # §10: "The {budget_seconds}-second test budget ran out ..."
-        self.assertIn(
-            "50", msg,
-            f"budget_exhausted (in-loop) message must state the budget seconds (§10): {msg}",
-        )
-        # §10: "Scored the code from {evaluated_round_label}."
-        self.assertIn(
-            "Scored the code from", msg,
-            f"budget_exhausted (in-loop) message must include 'Scored the code from' (§10): {msg}",
-        )
-        # Must NOT say "Accuracy and Tests are 0" (that is for the no-lock path)
-        self.assertNotIn(
-            "Accuracy and Tests are 0", msg,
-            f"budget_exhausted (lock exists) message must NOT say 'Accuracy and Tests are 0'. "
-            f"Message: {msg}",
-        )
-
-    async def test_r21_inloop_guard_distinct_from_resume_guard(self):
-        """In-loop guard fires mid-run (after write), not at resume entry.
-
-        The resume-entry guard fires when budget is spent BEFORE run_test_stage starts.
-        The in-loop guard fires AFTER the write turn runs and exhausts the budget.
-        Verify: the write phase IS called (budget was not spent on entry), but the fix
-        phase is NOT called (guard fires after verification)."""
-        phase_calls: list = []
-
-        async def fake_phase(run_id, phase, task_spec, plan, **kw):
-            phase_calls.append(phase)
-            # Write turn consumes the entire budget — budget was available at start.
-            self._record_phase_attempt(run_id, phase, active_seconds=50)
-            if phase == "test":
-                self._write_manifest()
-            return "tests_written"
-
-        self.w.phase = fake_phase
-
-        with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
-             patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
-            plan, stop_reason, _ = await self.w.run_test_stage(
-                self.run_id, self.task_spec, self.baseline, self.version_dir)
-
-        # Write phase must have been called (budget was available on entry)
-        self.assertIn(
-            "test", phase_calls,
-            f"Write phase must be called when budget is available on entry "
-            f"(distinguishes in-loop guard from resume guard). Phases: {phase_calls}",
-        )
-        # Fix phase must NOT have been called (in-loop guard fired)
-        self.assertNotIn(
-            "fix", phase_calls,
-            f"Fix phase must NOT be called — in-loop guard stopped before it. "
-            f"Phases: {phase_calls}",
-        )
-        # Stop code confirms the in-loop guard path (lock exists)
-        self.assertEqual(
-            stop_reason["code"], "budget_exhausted",
-            f"In-loop guard must give 'budget_exhausted' (R2-1). Got: {stop_reason}",
-        )
 
 
 # ══════════════════════════════════════════════════════════════════════════════

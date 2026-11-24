@@ -1,14 +1,14 @@
 # Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 # SPDX-License-Identifier: Apache-2.0
-"""Tests for fix L4: AgentCore InvokeAgentRuntimeCommand timeout derives from the
-test budget (test_active_seconds / remaining_test_budget_seconds), never from the
-development active_seconds, for test-stage phases.
+"""Tests: AgentCore InvokeAgentRuntimeCommand timeout is always the AWS maximum
+(3600 s) unless command_timeout is explicitly set, regardless of phase.
 
 Covers:
-  - start() limits dict reports test_active_seconds for test phases, active_seconds otherwise
-  - launch() derives timeout from test_active_seconds for test phases
-  - launch() derives timeout from remaining_test_budget_seconds when set in the job
-  - launch() still uses active_seconds for development phases
+  - Default timeout is 3600 s (AWS max) for develop, clarify, test, repair, fix phases
+  - Explicit command_timeout is clamped to 1..3600
+  - No phase distinction: test-stage phases and development phases use the same timeout
+  - start() limits dict reports command_timeout = 3600 by default
+  - launch() passes 3600 to the relay thread by default
 """
 import asyncio
 import io
@@ -34,12 +34,9 @@ def _agentcore_config(**kwargs):
     return AgentCoreConfig(**defaults)
 
 
-def _config(active_seconds=1800, test_active_seconds=3600, **ac_kwargs):
+def _config(**ac_kwargs):
     ac = _agentcore_config(**ac_kwargs)
-    cfg = Config(runtime="agentcore", agentcore=ac)
-    cfg.active_seconds = active_seconds
-    cfg.test_active_seconds = test_active_seconds
-    return cfg
+    return Config(runtime="agentcore", agentcore=ac)
 
 
 def _make_root(base: Path, run_id: str) -> Path:
@@ -50,9 +47,8 @@ def _make_root(base: Path, run_id: str) -> Path:
     return root
 
 
-def _make_agentcore(base: Path, active_seconds=1800, test_active_seconds=3600) -> AgentCore:
-    cfg = _config(active_seconds=active_seconds, test_active_seconds=test_active_seconds,
-                  data_dir=str(base / "data"))
+def _make_agentcore(base: Path, **ac_kwargs) -> AgentCore:
+    cfg = _config(data_dir=str(base / "data"), **ac_kwargs)
     ac = AgentCore(cfg)
     # Stub out all network clients so no real AWS calls happen.
     s3 = Mock()
@@ -68,8 +64,7 @@ def _make_agentcore(base: Path, active_seconds=1800, test_active_seconds=3600) -
     return ac
 
 
-def _inject_job(ac: AgentCore, run_id: str, phase: str,
-                remaining_test_budget_seconds=None) -> str:
+def _inject_job(ac: AgentCore, run_id: str, phase: str) -> str:
     """Inject a pre-built job dict into ac._jobs and return the container name."""
     name = "arena-" + run_id
     root = Path(ac.config.root) / "runs" / run_id
@@ -89,16 +84,45 @@ def _inject_job(ac: AgentCore, run_id: str, phase: str,
         "home_remote": "/var/tmp/mchc/" + run_id + "/home",
         "tools_uri": None,
     }
-    if remaining_test_budget_seconds is not None:
-        job["remaining_test_budget_seconds"] = remaining_test_budget_seconds
     ac._jobs[name] = job
     return name
+
+
+# ── _effective_command_timeout helper ────────────────────────────────────────
+
+class EffectiveCommandTimeoutTests(unittest.TestCase):
+    """_effective_command_timeout(cfg) returns the right value for all cases."""
+
+    def test_default_is_3600(self):
+        """With no command_timeout set, effective timeout is 3600 (AWS max)."""
+        cfg = _agentcore_config()
+        self.assertEqual(_effective_command_timeout(cfg), 3600)
+
+    def test_command_timeout_respected(self):
+        """command_timeout in config is used directly (within 1..3600)."""
+        cfg = _agentcore_config(command_timeout=2000)
+        self.assertEqual(_effective_command_timeout(cfg), 2000)
+
+    def test_command_timeout_clamped_to_max(self):
+        """command_timeout above 3600 is clamped to 3600."""
+        cfg = _agentcore_config(command_timeout=100_000)
+        self.assertEqual(_effective_command_timeout(cfg), 3600)
+
+    def test_command_timeout_clamped_to_min(self):
+        """command_timeout of 0 is clamped to 1."""
+        cfg = _agentcore_config(command_timeout=0)
+        self.assertEqual(_effective_command_timeout(cfg), 1)
+
+    def test_command_timeout_negative_clamped_to_min(self):
+        """Negative command_timeout is clamped to 1."""
+        cfg = _agentcore_config(command_timeout=-100)
+        self.assertEqual(_effective_command_timeout(cfg), 1)
 
 
 # ── start() limits dict ───────────────────────────────────────────────────────
 
 class StartLimitsDictTests(unittest.IsolatedAsyncioTestCase):
-    """start() must report the correct active_seconds in the returned limits dict."""
+    """start() must report command_timeout = 3600 by default for all phases."""
 
     async def asyncSetUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -116,57 +140,54 @@ class StartLimitsDictTests(unittest.IsolatedAsyncioTestCase):
             )
         return _inner
 
-    async def _do_start(self, phase, active_seconds=1800, test_active_seconds=3600):
-        ac = _make_agentcore(self.base, active_seconds=active_seconds,
-                             test_active_seconds=test_active_seconds)
+    async def _do_start(self, phase, **ac_kwargs):
+        ac = _make_agentcore(self.base, **ac_kwargs)
         ac._resolve_runtime = self._fake_resolve()
         run = {"id": "run-s1", "harness": "claude"}
         root = _make_root(self.base, "run-s1")
         return await ac.start(run, root, phase)
 
-    async def test_start_non_test_phase_reports_active_seconds(self):
-        info = await self._do_start("develop", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(info["limits"]["active_seconds"], 1800)
-
-    async def test_start_clarify_phase_reports_active_seconds(self):
-        info = await self._do_start("clarify", active_seconds=900, test_active_seconds=3600)
-        self.assertEqual(info["limits"]["active_seconds"], 900)
-
-    async def test_start_test_phase_reports_test_active_seconds(self):
-        info = await self._do_start("test", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(info["limits"]["active_seconds"], 3600)
-
-    async def test_start_repair_phase_reports_test_active_seconds(self):
-        info = await self._do_start("repair", active_seconds=1800, test_active_seconds=4000)
-        self.assertEqual(info["limits"]["active_seconds"], 4000)
-
-    async def test_start_fix_phase_reports_test_active_seconds(self):
-        info = await self._do_start("fix", active_seconds=1800, test_active_seconds=5000)
-        self.assertEqual(info["limits"]["active_seconds"], 5000)
-
-    async def test_start_command_timeout_uses_test_budget_for_test_phases(self):
-        """The command_timeout in the limits dict must reflect test_active_seconds."""
-        # With active_seconds=1800: effective = min(3600, 1800+600) = 2400
-        # With test_active_seconds=3600: effective = min(3600, 3600+600) = 3600
-        info = await self._do_start("test", active_seconds=1800, test_active_seconds=3600)
+    async def test_develop_phase_default_timeout_3600(self):
+        info = await self._do_start("develop")
         self.assertEqual(info["limits"]["command_timeout"], 3600)
 
-    async def test_start_command_timeout_uses_dev_budget_for_dev_phases(self):
-        """The command_timeout for development phases uses active_seconds."""
-        # With active_seconds=1800: effective = min(3600, 1800+600) = 2400
-        info = await self._do_start("develop", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(info["limits"]["command_timeout"], 2400)
+    async def test_clarify_phase_default_timeout_3600(self):
+        info = await self._do_start("clarify")
+        self.assertEqual(info["limits"]["command_timeout"], 3600)
+
+    async def test_test_phase_default_timeout_3600(self):
+        info = await self._do_start("test")
+        self.assertEqual(info["limits"]["command_timeout"], 3600)
+
+    async def test_repair_phase_default_timeout_3600(self):
+        info = await self._do_start("repair")
+        self.assertEqual(info["limits"]["command_timeout"], 3600)
+
+    async def test_fix_phase_default_timeout_3600(self):
+        info = await self._do_start("fix")
+        self.assertEqual(info["limits"]["command_timeout"], 3600)
+
+    async def test_command_timeout_set_respects_all_phases(self):
+        """When command_timeout is set, it applies equally to all phases."""
+        for phase in ("develop", "clarify", "test", "repair", "fix"):
+            with self.subTest(phase=phase):
+                info = await self._do_start(phase, command_timeout=2000)
+                self.assertEqual(info["limits"]["command_timeout"], 2000,
+                                 f"Phase '{phase}' must use command_timeout=2000")
+
+    async def test_no_phase_distinction_between_test_and_dev(self):
+        """Test-stage phases must get the same timeout as development phases."""
+        dev_info = await self._do_start("develop")
+        test_info = await self._do_start("test")
+        self.assertEqual(dev_info["limits"]["command_timeout"],
+                         test_info["limits"]["command_timeout"],
+                         "develop and test phases must have the same command_timeout")
 
 
 # ── launch() timeout ─────────────────────────────────────────────────────────
 
 class LaunchTimeoutTests(unittest.IsolatedAsyncioTestCase):
-    """launch() must pass the right timeout to the relay thread.
-
-    The relay thread args are (arn, qualifier, session_id, command, timeout, loop,
-    remote, client).  We capture args[4] (the timeout) by replacing threading.Thread
-    with a fake that records what it was constructed with and does not actually start.
-    """
+    """launch() must pass the correct timeout to the relay thread for all phases."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -189,8 +210,6 @@ class LaunchTimeoutTests(unittest.IsolatedAsyncioTestCase):
             def join(self_th, timeout=None):
                 pass
 
-        # Replace _mirror_loop with a coroutine that immediately returns to prevent
-        # "coroutine never awaited" warnings when create_task receives the real one.
         async def _noop_mirror(*args, **kwargs):
             return
 
@@ -207,76 +226,39 @@ class LaunchTimeoutTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(captured), 1, "Expected exactly one relay Thread call")
         return captured[0]
 
-    def _launch_timeout(self, phase, active_seconds=1800, test_active_seconds=3600,
-                        remaining=None):
-        ac = _make_agentcore(self.base, active_seconds=active_seconds,
-                             test_active_seconds=test_active_seconds)
-        name = _inject_job(ac, f"run-{phase}", phase,
-                           remaining_test_budget_seconds=remaining)
+    def _launch_timeout(self, phase, **ac_kwargs):
+        ac = _make_agentcore(self.base, **ac_kwargs)
+        name = _inject_job(ac, f"run-{phase}", phase)
         return self._captured_timeout(ac, name)
 
-    def test_develop_phase_uses_active_seconds(self):
-        # active_seconds=1800 → timeout = min(3600, 1800+600) = 2400
-        t = self._launch_timeout("develop", active_seconds=1800)
-        self.assertEqual(t, 2400)
+    def test_develop_phase_uses_3600_by_default(self):
+        self.assertEqual(self._launch_timeout("develop"), 3600)
 
-    def test_clarify_phase_uses_active_seconds(self):
-        t = self._launch_timeout("clarify", active_seconds=1800)
-        self.assertEqual(t, 2400)
+    def test_clarify_phase_uses_3600_by_default(self):
+        self.assertEqual(self._launch_timeout("clarify"), 3600)
 
-    def test_test_phase_uses_test_active_seconds(self):
-        # test_active_seconds=3600 → timeout = min(3600, 3600+600) = 3600
-        t = self._launch_timeout("test", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(t, 3600)
+    def test_test_phase_uses_3600_by_default(self):
+        self.assertEqual(self._launch_timeout("test"), 3600)
 
-    def test_repair_phase_uses_test_active_seconds(self):
-        t = self._launch_timeout("repair", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(t, 3600)
+    def test_repair_phase_uses_3600_by_default(self):
+        self.assertEqual(self._launch_timeout("repair"), 3600)
 
-    def test_fix_phase_uses_test_active_seconds(self):
-        t = self._launch_timeout("fix", active_seconds=1800, test_active_seconds=3600)
-        self.assertEqual(t, 3600)
+    def test_fix_phase_uses_3600_by_default(self):
+        self.assertEqual(self._launch_timeout("fix"), 3600)
 
-    def test_test_phase_not_capped_by_active_seconds(self):
-        """When test_active_seconds > active_seconds the ceiling is NOT active_seconds."""
-        # active_seconds=900, test_active_seconds=3600
-        # Without the fix: min(3600, 900+600) = 1500
-        # With the fix:    min(3600, 3600+600) = 3600
-        t = self._launch_timeout("test", active_seconds=900, test_active_seconds=3600)
-        self.assertGreater(t, 900 + 600)
-        self.assertEqual(t, 3600)
+    def test_command_timeout_applied_uniformly(self):
+        """command_timeout=2000 applies to every phase."""
+        for phase in ("develop", "clarify", "test", "repair", "fix"):
+            with self.subTest(phase=phase):
+                t = self._launch_timeout(phase, command_timeout=2000)
+                self.assertEqual(t, 2000,
+                                 f"Phase '{phase}' must use command_timeout=2000")
 
-    def test_remaining_test_budget_overrides_full_test_budget(self):
-        """When job['remaining_test_budget_seconds'] is set, that value drives the timeout."""
-        # remaining=1200 → timeout = min(3600, 1200+600) = 1800
-        t = self._launch_timeout("test", active_seconds=1800, test_active_seconds=3600,
-                                 remaining=1200)
-        self.assertEqual(t, _effective_command_timeout(_agentcore_config(), 1200))
-
-    def test_remaining_test_budget_for_repair_phase(self):
-        """remaining_test_budget_seconds applies to repair turns too."""
-        t = self._launch_timeout("repair", active_seconds=1800, test_active_seconds=3600,
-                                 remaining=600)
-        self.assertEqual(t, _effective_command_timeout(_agentcore_config(), 600))
-
-    def test_remaining_test_budget_for_fix_phase(self):
-        t = self._launch_timeout("fix", active_seconds=1800, test_active_seconds=3600,
-                                 remaining=800)
-        self.assertEqual(t, _effective_command_timeout(_agentcore_config(), 800))
-
-    def test_develop_phase_ignores_remaining_test_budget(self):
-        """remaining_test_budget_seconds in a develop job has no effect on the timeout."""
-        # Even if the job carries the key, develop phases must use active_seconds.
-        t = self._launch_timeout("develop", active_seconds=1800, test_active_seconds=3600,
-                                 remaining=600)
-        # Should use active_seconds=1800, not remaining=600
-        self.assertEqual(t, _effective_command_timeout(_agentcore_config(), 1800))
-
-    def test_timeout_never_derived_from_active_seconds_for_test_phase(self):
-        """Test phase timeout must NOT equal what active_seconds would produce
-        when test_active_seconds differs from active_seconds."""
-        dev_timeout = _effective_command_timeout(_agentcore_config(), 1800)   # 2400
-        test_timeout = _effective_command_timeout(_agentcore_config(), 3600)  # 3600
-        t = self._launch_timeout("test", active_seconds=1800, test_active_seconds=3600)
-        self.assertNotEqual(t, dev_timeout)
-        self.assertEqual(t, test_timeout)
+    def test_no_phase_distinction_between_test_and_dev_phases(self):
+        """Test-stage phases must get the exact same relay-thread timeout as develop."""
+        for phase in ("test", "repair", "fix"):
+            with self.subTest(phase=phase):
+                dev_t = self._launch_timeout("develop")
+                test_t = self._launch_timeout(phase)
+                self.assertEqual(dev_t, test_t,
+                                 f"develop and {phase} must receive the same timeout")

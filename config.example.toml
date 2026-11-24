@@ -14,13 +14,10 @@ artifact_paths = []
 # RUNTIME in deploy.properties selects where harnesses run: native (macOS Seatbelt here) or
 # agentcore (Bedrock AgentCore microVMs).
 host = "127.0.0.1"
-active_seconds = 1800
 setup_seconds = 180
 check_seconds = 180
 max_turns = 80
 # Test-stage settings (harness-written-tests flow, planning_model required).
-test_active_seconds = 3600 # harness's own active time across all test-stage turns;
-                           # does NOT include the test agent review, sandbox runs, or waiting.
 test_fix_rounds = 2        # app-driven follow-up turns after the write turn.
 memory = "2g"
 pids = 256
@@ -67,7 +64,10 @@ cache_dir = "mchc-cache"         # durable tools cache, relative to workspace_mo
                                         # Never put SQLite there — the mount has no locking.
 idle_session_timeout = 900              # seconds before an idle session is stopped
 max_lifetime = 28800                    # hard ceiling on a session's total lifetime
-# command_timeout = 3600                # InvokeAgentRuntimeCommand timeout (1..3600)
+# command_timeout = 3600                # InvokeAgentRuntimeCommand timeout (1..3600, AWS max).
+                                        # Defaults to 3600; each AgentCore turn runs until the
+                                        # harness finishes — there is no development or test-stage
+                                        # time limit that could shorten it.
 control_poll_seconds = 0.5              # how often the host mirrors control files
 python_runtime = "PYTHON_3_12"          # codeConfiguration runtime identifier
 entry_point = ["main.py"]               # codeConfiguration entryPoint

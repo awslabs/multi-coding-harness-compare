@@ -32,6 +32,19 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&
 const text = (s) => String(s ?? "").replaceAll("_", " ");
 const score = (v) => v == null ? "—" : Number(v).toFixed(1);
 const duration = (s) => s == null ? "—" : s < 60 ? `${Math.floor(s)}s` : s < 3600 ? `${Math.floor(s/60)}m ${Math.floor(s%60)}s` : `${(s/3600).toFixed(1)}h`;
+// Format a test_progress event's data field into an HTML-safe label for activity rows and
+// the live panel progress line.  All harness-supplied strings are escaped.
+function testProgressLabel(prog) {
+  if(!prog) return "";
+  const r = prog.round != null ? `round ${prog.round}` : "";
+  const rp = r ? esc(r) + " " : "";
+  if(prog.step === "turn") return `${rp}${esc(text(prog.kind))} turn`;
+  if(prog.step === "verify") return `${rp}verifying ${esc(String(prog.total ?? "?"))} check${prog.total === 1 ? "" : "s"}`;
+  if(prog.step === "check") return `${rp}check ${esc(String(prog.index))}/${esc(String(prog.total))} · ${esc(prog.check_id)} · ${esc(prog.status)}`;
+  if(prog.step === "verified") return `${rp}verified: ${esc(String(prog.passed ?? 0))} passed, ${esc(String(prog.failed ?? 0))} failed, ${esc(String(prog.errors ?? 0))} errors`;
+  if(prog.step === "stopped") return `stopped: ${esc(text(prog.code))}`;
+  return esc(String(prog.step || ""));
+}
 const tokens = (n) => n == null ? "—" : n.toLocaleString();
 const pretty = (x) => esc(JSON.stringify(x, null, 2));
 const effortLabel = (e) => e === "highest" ? "highest supported" : e;
@@ -257,10 +270,7 @@ function testStageSection(run) {
   const stopCode = stopReason.code;
   const stopMsg = stopReason.message;
 
-  // Budget: prefer test_stages entry values; fall back to computed/configured.
-  const budgetSecs = stageEntry?.budget_seconds != null
-    ? stageEntry.budget_seconds
-    : current?.limits?.test_active_seconds;
+  // Time spent: the stage entry's own count, or the test-stage attempts' total.
   const usedSecs = stageEntry
     ? stageEntry.used_seconds
     : (run.attempts || [])
@@ -290,7 +300,7 @@ function testStageSection(run) {
   return `<div class="evidence-row"><h3>Test stage</h3>
     <p><b>Outcome:</b> ${esc(text(stopCode))}</p>
     ${stopCode !== "all_passed" ? `<p class="test-stage-stop-reason">${esc(stopMsg)}</p>` : `<p>${esc(stopMsg)}</p>`}
-    ${budgetSecs != null ? `<p><b>Budget:</b> ${esc(duration(usedSecs))} used of ${esc(duration(budgetSecs))}</p>` : ""}
+    ${usedSecs != null ? `<p><b>Time spent:</b> ${esc(duration(usedSecs))}</p>` : ""}
     ${evaluatedRound != null ? `<p><b>Evaluated round:</b> ${esc(evaluatedRound)}</p>` : ""}
     ${rounds.length ? `<details><summary>${rounds.length} test-stage round${rounds.length===1?"":"s"}</summary><ul>${rounds.map(r=>`<li><b>${esc(text(r.kind))}</b> (round ${esc(r.number)}): ${esc(r.outcome || "—")} · ${esc(duration(r.active_seconds))}</li>`).join("")}</ul></details>` : ""}
     ${lockFiles.length ? `<details><summary>${lockFiles.length} locked test file${lockFiles.length===1?"":"s"}</summary><ul>${lockFiles.map(f=>`<li><code>${esc(f)}</code>${autoLockedSet.has(f) ? ` <small class="auto-locked-badge">(auto-locked)</small>` : ""}</li>`).join("")}</ul></details>` : ""}
@@ -735,7 +745,7 @@ function activity(run) {
       const method=event.data.method || "";
       if(!["tool_call","tool_call_update"].includes(update?.sessionUpdate) &&
          !/item\/(started|completed)|commandExecution|fileChange/.test(method)) continue;
-    } else if(!["text","diagnostic","error","status"].includes(event.type)) continue;
+    } else if(!["text","diagnostic","error","status","test_progress"].includes(event.type)) continue;
     const previous=grouped[grouped.length-1];
     if(event.type==="text" && previous?.type==="text") previous.data.text += event.data.text || "";
     else grouped.push({...event,data:{...event.data}});
@@ -747,9 +757,21 @@ function activity(run) {
   return rows.map(e => {
     const time = new Date(e.at*1000).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit",second:"2-digit"});
     const content = e.type === "native" ? `<details><summary>${esc(e.data.method || e.data.message_type || "Tool activity")}</summary><pre>${pretty(e.data)}</pre></details>` :
+      e.type === "test_progress" ? `<span class="test-progress-label">Test: ${testProgressLabel(e.data)}</span>` :
       esc(e.data.text || e.data.message || (e.data.status ? statusLabel(e.data.status, current?.test_review) : ""));
     return `<div class="log-entry"><time>${time}</time>${content}</div>`;
   }).join("") + (run?.evaluation_scope_note ? `<p class="evaluation-scope-note">${esc(run.evaluation_scope_note)}</p>` : "");
+}
+// Live test-progress line shown below the activity feed while a run is in its test stage.
+// Reads test_stages[-1].current, which the worker updates on each test_progress event.
+function liveTestProgress(run) {
+  const stages = run?.test_stages;
+  // A stage that crashed or was interrupted can keep its last step; show it only while testing.
+  if(!stages?.length || run.status !== "testing") return "";
+  const prog = stages[stages.length - 1]?.current;
+  if(!prog) return "";
+  const ago = prog.at ? Math.round(Date.now() / 1000 - prog.at) : null;
+  return `<div class="test-progress-line"><span>Testing · ${testProgressLabel(prog)}</span>${ago != null ? `<small>${ago}s ago</small>` : ""}</div>`;
 }
 function followUpPanelStatus(run) {
   const fus = (current?.follow_ups || []).filter(f => addressedTo(f, run));
@@ -777,7 +799,7 @@ function renderPanels() {
     }
     const model = run ? (run.model || run.requested_model || "Native default") : (slot.model || system?.harnesses?.[harness]?.model || "Native default");
     const effort = run ? run.requested_effort : (slot.effort || system?.harnesses?.[harness]?.effort);
-    return `<article class="panel ${esc(harness)}"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><div><h3>${esc(label)}</h3><small>${esc(model)}${effort ? ` · effort ${esc(effort)}` : ""}</small>${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</div>${badge(run?.status)}</div>${current?.test_review?.failure?`<div class="panel-fail-strip">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></div>`:""}${hasTestStageFailure(run)?`<div class="panel-fail-strip">${esc(run.test_stop_reason.message)}</div>`:""}${testAgentReviewFailure(run)?`<div class="panel-fail-strip">${esc(testAgentReviewFailure(run).message)}</div>`:""}<div class="panel-activity" data-activity="${esc(run?.id || slot.key)}">${activity(run)}</div><div class="panel-stats"><div><label>ACTIVE TIME</label><strong>${duration(run?.duration?.active)}</strong></div><div><label>TOKENS ${run?.usage?.completeness==="partial"?"· PARTIAL":""}</label><strong>${tokens(run?.usage?.total)}</strong>${creditsNote(run)}</div><div><label>OVERALL</label><strong>${score(run?.evaluation?.overall)}</strong></div></div>${projectOutputSummary(run)}<div class="panel-footer">${run?`<button data-review="${esc(run.id)}">Inspect run ↗</button>${run.artifacts?.patch?`<a href="/api/runs/${esc(run.id)}/patch">↓ Patch</a>`:""}${terminal.has(run.status)?`<button data-resume="${esc(run.id)}" class="cancel-run" ${artifactRetryAttributes()}>Resume</button>`:`<button data-cancel="${esc(run.id)}" class="cancel-run">Cancel</button>`}`:`<span class="subtle">Isolated checkout · independent session</span>`}${followUpPanelStatus(run)}</div></article>`;
+    return `<article class="panel ${esc(harness)}"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><div><h3>${esc(label)}</h3><small>${esc(model)}${effort ? ` · effort ${esc(effort)}` : ""}</small>${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</div>${badge(run?.status)}</div>${current?.test_review?.failure?`<div class="panel-fail-strip">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></div>`:""}${hasTestStageFailure(run)?`<div class="panel-fail-strip">${esc(run.test_stop_reason.message)}</div>`:""}${testAgentReviewFailure(run)?`<div class="panel-fail-strip">${esc(testAgentReviewFailure(run).message)}</div>`:""}<div class="panel-activity" data-activity="${esc(run?.id || slot.key)}">${activity(run)}</div>${liveTestProgress(run)}<div class="panel-stats"><div><label>ACTIVE TIME</label><strong>${duration(run?.duration?.active)}</strong></div><div><label>TOKENS ${run?.usage?.completeness==="partial"?"· PARTIAL":""}</label><strong>${tokens(run?.usage?.total)}</strong>${creditsNote(run)}</div><div><label>OVERALL</label><strong>${score(run?.evaluation?.overall)}</strong></div></div>${projectOutputSummary(run)}<div class="panel-footer">${run?`<button data-review="${esc(run.id)}">Inspect run ↗</button>${run.artifacts?.patch?`<a href="/api/runs/${esc(run.id)}/patch">↓ Patch</a>`:""}${terminal.has(run.status)?`<button data-resume="${esc(run.id)}" class="cancel-run" ${artifactRetryAttributes()}>Resume</button>`:`<button data-cancel="${esc(run.id)}" class="cancel-run">Cancel</button>`}<button data-status="${esc(run.id)}" class="status-run">Status</button>`:`<span class="subtle">Isolated checkout · independent session</span>`}${followUpPanelStatus(run)}</div></article>`;
   }).join("");
   document.querySelectorAll("[data-activity]").forEach(el => el.scrollTop=el.scrollHeight);
   document.querySelectorAll("[data-review]").forEach(el => el.onclick=() => openReview(el.dataset.review));
@@ -787,6 +809,7 @@ function renderPanels() {
   document.querySelectorAll("[data-resume]").forEach(el => el.onclick=async () => {
     try { await api(`/runs/${el.dataset.resume}/resume`, {}); toast("Resume queued for the existing comparison."); await refresh(); } catch(e) { toast(e.message); }
   });
+  document.querySelectorAll("[data-status]").forEach(el => el.onclick = () => openStatus(el.dataset.status).catch(e => toast(e.message)));
   document.querySelectorAll("a.test-fail-link").forEach(a => a.onclick = () => {
     const el = $("test-review-failure");
     if(el) { el.classList.add("failure-highlight"); setTimeout(() => el.classList.remove("failure-highlight"), 1600); }
@@ -888,7 +911,7 @@ function renderTestReview() {
       <p id="test-proposal-progress" role="status">${esc(progress)}</p>` : ""}
     ${developing ? `<p class="notice">${review.generation_status==="generating" ? "The shared planner is writing executable tests from your approved scenarios." : "Executable test development is queued."} Your answers are recorded; you do not need to enter them again.</p>
       <p id="test-generation-progress" role="status">${esc(progress)}</p>` : ""}
-    ${newFlowApproved ? `<p class="notice">Each harness writes and runs its own test suite. Test scenarios are drawn from this proposal; each harness's implementation is exercised only by that harness's own tests. The harness's active time budget is ${duration(current?.limits?.test_active_seconds)} (excluding test-agent review time).</p>` : ""}
+    ${newFlowApproved ? `<p class="notice">Each harness writes and runs its own test suite. Test scenarios are drawn from this proposal; each harness's implementation is exercised only by that harness's own tests.</p>` : ""}
     ${review.failure ? testReviewFailureBlock(review.failure) : review.status==="generation_failed" ? '<p class="notice">The approved tests could not be developed, so these checks have not run. Your approval is retained; retry develops the same approved scenarios.</p>' : ""}
     ${!review.failure && review.error ? `<p class="notice" role="alert">${esc(review.error)}</p>` : ""}
     ${proposal ? `<p>${esc(proposal.summary)}</p>
@@ -1089,6 +1112,60 @@ async function openReview(id, tab="summary") {
   $("review-title").textContent=`${slotLabel(reviewRun)} · implementation & evidence`;
   $("review-dialog").showModal();
   await reviewTab(tab);
+}
+// Open the status box for a run: fetch the snapshot, render it, show the dialog.
+async function openStatus(runId) {
+  $("status-title").textContent = "Run status";
+  $("status-content").innerHTML = "Loading…";
+  $("status-dialog").showModal();
+  try {
+    const snap = await api(`/runs/${runId}/status`);
+    renderStatusBox(snap, runId);
+  } catch(e) {
+    $("status-content").innerHTML = `<p>${esc(e.message)}</p>`;
+  }
+}
+// Render a status snapshot into the status dialog.  Called with GET result or after Summarize.
+function renderStatusBox(snap, runId) {
+  const now = Date.now() / 1000;
+  const lastAgo = snap.last_activity_at != null ? Math.round(now - snap.last_activity_at) : null;
+  const turnLine = snap.turn ? `Turn: ${esc(text(snap.turn.phase))} · ${esc(duration(snap.turn.elapsed_seconds))} elapsed · ${esc(duration(snap.turn.active_seconds_so_far))} active` : "";
+  const stageLine = (() => {
+    const s = snap.stage;
+    if(!s) return "";
+    if(s.round == null) return `Test stage (spec v${esc(String(s.spec_version))}): ${esc(text(s.status))}` +
+      (s.used_seconds != null ? ` · time spent ${esc(duration(s.used_seconds))}` : "");
+    let line = `Stage: spec v${esc(String(s.spec_version))} · round ${esc(String(s.round))} (${esc(text(s.kind))}) · ${esc(text(s.step))}`;
+    if(s.checks) line += ` · ${esc(String(s.checks.done))}/${esc(String(s.checks.total))} checks (${esc(String(s.checks.passed))}P ${esc(String(s.checks.failed))}F)`;
+    if(s.elapsed_seconds != null) line += ` · ${esc(duration(s.elapsed_seconds))} elapsed`;
+    return line;
+  })();
+  const recentRows = (snap.recent || []).map(item => {
+    const time = new Date(item.at * 1000).toLocaleTimeString([], {hour:"2-digit", minute:"2-digit", second:"2-digit"});
+    return `<div class="log-entry"><time>${time}</time>${esc(item.text)}</div>`;
+  }).join("");
+  $("status-content").innerHTML =
+    `<p class="status-headline"><b>${esc(snap.headline || "")}</b></p>` +
+    (turnLine ? `<p class="subtle">${turnLine}</p>` : "") +
+    (stageLine ? `<p class="subtle">${stageLine}</p>` : "") +
+    `<div class="status-recent">${recentRows || "<p class='subtle'>No recent activity.</p>"}</div>` +
+    (lastAgo != null ? `<p class="subtle">Last activity ${lastAgo}s ago</p>` : "") +
+    `<div class="status-actions"><button id="status-summarize" data-run="${esc(runId)}">Summarize</button>` +
+    `<span id="status-explanation" class="hidden"></span></div>`;
+  // Summarize: POST to the same endpoint — the server calls the judge model.
+  $("status-summarize").onclick = async () => {
+    $("status-summarize").disabled = true;
+    $("status-explanation").textContent = "Asking model for a summary…";
+    $("status-explanation").classList.remove("hidden");
+    try {
+      const result = await api(`/runs/${runId}/status`, {});
+      $("status-explanation").textContent = result.explanation || result.explanation_error || "No explanation returned.";
+    } catch(e) {
+      $("status-explanation").textContent = e.message;
+    } finally {
+      $("status-summarize").disabled = false;
+    }
+  };
 }
 function failureReason(check) {
   const lines = String(check.log || "").split("\n").map(line=>line.trim()).filter(Boolean);

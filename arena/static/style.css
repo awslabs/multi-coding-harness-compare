@@ -105,3 +105,11 @@ td .evaluation-scope-note{margin-top:5px;max-width:180px;font-size:10px}
 @keyframes failure-pop{0%,100%{outline:0 solid transparent}35%{outline:3px solid #e8a96a;outline-offset:3px}}
 .failure-highlight{animation:failure-pop 1.6s ease}
 .auto-locked-badge{font-size:9px;color:#768498;border:1px solid #2d3c50;border-radius:3px;padding:1px 5px;letter-spacing:.3px;vertical-align:middle}
+.test-progress-line{padding:7px 17px;border-top:1px solid #242e3c;font-size:11px;color:#8ca0bc;display:flex;justify-content:space-between;align-items:center}
+.test-progress-line small{color:#566475}
+.test-progress-label{color:#a0b4cc}
+.status-run{color:#9baabd}
+.status-headline{color:var(--text);font-size:13px;margin:0 0 8px}
+.status-recent{max-height:200px;overflow:auto;border:1px solid var(--line);border-radius:5px;padding:10px;margin:10px 0;font-size:11px;color:#8c9aad}
+.status-actions{display:flex;align-items:flex-start;gap:10px;flex-wrap:wrap;margin-top:14px}
+#status-explanation{flex-basis:100%;white-space:pre-wrap;color:#aebdd0;font-size:12px;margin-top:6px}

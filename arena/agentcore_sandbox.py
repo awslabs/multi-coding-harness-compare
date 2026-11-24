@@ -260,6 +260,25 @@ def _sha256_file(path: Path):
         return None
 
 
+def _host_member(member, dest):
+    """tarfile's data filter, leaving out what it refuses instead of failing the whole tree.
+
+    Links to absolute paths or out of the tree point into the microVM, and special files
+    mean nothing here. Any other refusal still fails the extraction.
+    """
+    try:
+        return tarfile.data_filter(member, dest)
+    except (tarfile.AbsoluteLinkError, tarfile.LinkOutsideDestinationError, tarfile.SpecialFileError):
+        return None
+
+
+def _transfer_failure(cause: str) -> HarnessTurnError:
+    # Not the harness's doing, and retrying blindly would fail the same way.
+    return HarnessTurnError(
+        "Workspace transfer from the AgentCore microVM failed, so this turn's changes did not "
+        f"reach this computer: {cause}", terminal=True)
+
+
 def _harness_env(harness: str, cfg, harness_cfg) -> dict:
     # The microVM gets credentials from the AgentCore execution role; no long-lived keys forwarded.
     env: dict = {}
@@ -286,11 +305,14 @@ def _harness_env(harness: str, cfg, harness_cfg) -> dict:
     return env
 
 
-def _effective_command_timeout(cfg, active_seconds: float = 0) -> int:
+def _effective_command_timeout(cfg) -> int:
+    """Return the InvokeAgentRuntimeCommand timeout: 3600 s (AWS max) or clamped command_timeout."""
     if hasattr(cfg, "effective_command_timeout"):
-        return cfg.effective_command_timeout(active_seconds)
-    base = cfg.command_timeout or int(active_seconds + 600)
-    return max(1, min(3600, base))
+        return cfg.effective_command_timeout()
+    # Fallback when cfg is AgentCoreConfig directly.
+    if cfg.command_timeout is not None:
+        return max(1, min(cfg.command_timeout, 3600))
+    return 3600
 
 
 def _is_retryable_exc(exc: Exception) -> bool:
@@ -340,6 +362,7 @@ class RemoteProcess:
         self._done: asyncio.Event = asyncio.Event()
         self._error: Exception | None = None
         self._result: dict | None = None
+        self._upload_error: str | None = None
 
     @property
     def stdout(self):
@@ -392,7 +415,10 @@ class RemoteProcess:
                 self.returncode = data.get("code", 0)
                 self._done.set()
         elif kind == "note":
-            log.info("agentcore[%s]: %s", self._root.name, data.get("text", ""))
+            text = data.get("text", "")
+            if text.startswith("workspace upload failed"):
+                self._upload_error = text
+            log.info("agentcore[%s]: %s", self._root.name, text)
 
     def _set_returncode(self, code: int):
         if self.returncode is None:
@@ -690,8 +716,8 @@ class AgentCore:
             "limits": {
                 "idle_session_timeout": cfg.idle_session_timeout,
                 "max_lifetime": cfg.max_lifetime,
-                "command_timeout": cfg.command_timeout,
-                "active_seconds": self.config.active_seconds,
+                # AWS caps each AgentCore turn at 3600 s; command_timeout narrows it.
+                "command_timeout": _effective_command_timeout(cfg),
             },
         }
 
@@ -946,12 +972,6 @@ class AgentCore:
                         continue
                     raise
 
-        # For test-stage phases the budget ceiling is test_active_seconds, not
-        # active_seconds (the development budget).  Use the same inline set that
-        # launch() uses so the two paths stay in sync without a cross-module import.
-        _is_test_phase = phase in {"test", "repair", "fix"}
-        active_seconds = (self.config.test_active_seconds
-                          if _is_test_phase else self.config.active_seconds)
         return {
             **info,
             "name": name,
@@ -964,10 +984,10 @@ class AgentCore:
             "network": ("Outbound HTTPS via the AgentCore execution role; "
                         "no inbound; sessionStorage persists across turns of the same run"),
             "limits": {
-                "command_timeout": _effective_command_timeout(cfg, active_seconds),
+                # AWS caps each AgentCore turn at 3600 s; command_timeout narrows it.
+                "command_timeout": _effective_command_timeout(cfg),
                 "idle_session_timeout": cfg.idle_session_timeout,
                 "max_lifetime": cfg.max_lifetime,
-                "active_seconds": active_seconds,
             },
             "home_setup": home_setup,
             "configuration": {
@@ -1119,23 +1139,10 @@ class AgentCore:
             "region": cfg.region,
         }
         command = _build_command(BOOTSTRAP, json.dumps(payload).encode())
-        # Derive the remote ceiling from the run's active budget, as documented.
-        # Passing 0 here pinned it to 600s no matter how large active_seconds was,
-        # and also capped any explicit command_timeout to that same 600s ceiling.
-        # This clock runs while the turn is paused for a human answer, so a short
-        # ceiling kills a harness that asked a clarifying question.
-        #
-        # For test-stage phases the budget ceiling must be derived from the
-        # remaining test budget (DESIGN §9.2), never from development active_seconds.
-        # The worker passes the exact remaining budget via job["remaining_test_budget_seconds"]
-        # when available; otherwise the full test_active_seconds is used as a safe upper bound.
-        # Using {"test", "repair", "fix"} inline avoids a circular import from worker.py.
-        if phase in {"test", "repair", "fix"}:
-            remaining_test = job.get("remaining_test_budget_seconds",
-                                     self.config.test_active_seconds)
-            timeout = _effective_command_timeout(cfg, remaining_test)
-        else:
-            timeout = _effective_command_timeout(cfg, self.config.active_seconds)
+        # AWS caps each InvokeAgentRuntimeCommand at 3600 s; command_timeout narrows it.
+        # There is no per-turn budget enforcement: turns run until they finish or the
+        # harness itself stops, so the ceiling is always the AWS maximum.
+        timeout = _effective_command_timeout(cfg)
 
         loop = asyncio.get_running_loop()
         remote = RemoteProcess(root=root)
@@ -1166,6 +1173,29 @@ class AgentCore:
         remote = job.get("remote")
         if remote is not None and remote._error is not None:
             raise remote._error
+
+    async def collect(self, name: str) -> None:
+        """Install the workspace and HOME a finished turn uploaded, or fail the turn.
+
+        Until then the turn's changes exist only in the microVM. stop() also installs them,
+        for turns that end early, but there a failure can only be logged.
+        """
+        job = self._jobs.get(name)
+        remote = job.get("remote") if job else None
+        if remote is None or not job.get("root"):
+            return
+        result = remote._result or {}
+        bucket, key = result.get("bucket"), result.get("key")
+        if not (bucket and key):
+            if job.get("phase") == "clarify":
+                return  # a clarify turn without session state uploads nothing
+            raise _transfer_failure(remote._upload_error or "the microVM uploaded no result")
+        try:
+            await self._download_workspace(job["root"], bucket, key)
+        except Exception as exc:
+            # stop() tries once more, so a passing fault still leaves Resume the newer files.
+            raise _transfer_failure(str(exc) or type(exc).__name__) from exc
+        job["collected"] = True
 
     # ── pause / unpause ──────────────────────────────────────────────────────
 
@@ -1240,15 +1270,16 @@ class AgentCore:
                 # daemon thread — wrap in to_thread so the event loop is not stalled
                 await asyncio.to_thread(relay.join, timeout=2)
 
-            # Download workspace if the in-VM agent uploaded it
+            # Download workspace if the in-VM agent uploaded it and collect() has not
             if remote is not None and remote._result and root:
                 r = remote._result
                 b, k = r.get("bucket"), r.get("key")
                 if b and k:
-                    try:
-                        await self._download_workspace(root, b, k)
-                    except Exception as exc:
-                        log.warning("workspace download failed: %s", exc)
+                    if not job.get("collected"):
+                        try:
+                            await self._download_workspace(root, b, k)
+                        except Exception as exc:
+                            log.warning("workspace download failed: %s", exc)
                     # Delete all versions so stale versions on a versioned bucket cannot
                     # be read by another user's execution role.
                     try:
@@ -1470,7 +1501,11 @@ class AgentCore:
         incoming.mkdir(parents=True, exist_ok=True)
 
         with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-            tf.extractall(str(incoming), filter="data")
+            tf.extractall(str(incoming), filter=_host_member)
+        # A link to a member left out above dangles, and snapshots cannot copy one.
+        for path in list(incoming.rglob("*")):
+            if path.is_symlink() and not path.exists():
+                path.unlink()
 
         # "workspace" is required; "home" only appears once the harness has session state.
         # An older tarball without either arcname is the workspace itself.

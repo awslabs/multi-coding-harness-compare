@@ -583,7 +583,10 @@ class CandidateTestRunner:
 
     async def run(self, snapshot: Path, plan: Plan, evidence_dir: Path, baseline_results=None,
                   cancellation=None, baseline_snapshot: Path | None = None,
-                  verification_context: dict | None = None) -> dict:
+                  verification_context: dict | None = None,
+                  on_check=None) -> dict:
+        # on_check(entry): optional callback called after each check entry is finalised,
+        # for the live test_progress events (see worker.run_test_stage).
         snapshot, evidence_dir = snapshot.resolve(), evidence_dir.resolve()
         if baseline_snapshot is not None:
             baseline_snapshot = baseline_snapshot.resolve()
@@ -799,6 +802,11 @@ class CandidateTestRunner:
             entry["ended_at"] = time.time()
             (evidence_dir / (check.id + ".log")).write_text(entry["log"])
             result["checks"].append(entry)
+            if on_check is not None:
+                try:
+                    on_check(entry)
+                except Exception:
+                    pass  # progress callbacks must not break verification
         (evidence_dir / "results.json").write_text(json.dumps(result, indent=2))
         return result
 

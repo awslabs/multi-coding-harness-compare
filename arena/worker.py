@@ -598,7 +598,7 @@ class Worker:
                 # DESIGN 8/9.3: runs in testing/reviewing_tests are recovered like
                 # interrupted development: stop orphaned processes, close the open attempt
                 # with correct active-seconds accounting, then move to waiting_test_review
-                # so the test stage re-runs (or finishes quickly if the budget is spent).
+                # so the test stage re-runs.
                 if r["status"] in ("testing", "reviewing_tests"):
                     await self.runtime.stop("arena-" + r["id"])
                     recovered_at = now()
@@ -614,8 +614,7 @@ class Worker:
                             active_seconds=observed,
                             unobserved_active_seconds=(recovered_at - last_observed
                                 if r["status"] == "testing" else 0),
-                            timing_note="Worker-offline processing was not measured; "
-                                "test-stage budget may have been partially consumed.")
+                            timing_note="Worker-offline processing was not measured.")
                     self.store.transition(r["id"], "waiting_test_review",
                         attempts=attempts,
                         note="Test stage interrupted by worker restart; "
@@ -640,7 +639,7 @@ class Worker:
                     attempt.update(ended_at=recovered_at, outcome="interrupted", active_seconds=observed,
                         unobserved_active_seconds=(recovered_at-last_observed
                             if r["status"] in ("clarifying", "developing", "testing") else 0),
-                        timing_note="Worker-offline processing was not measured; possible native execution is conservatively reserved against the active budget.")
+                        timing_note="Worker-offline processing was not measured.")
                 self.store.transition(r["id"], "interrupted",
                     attempts=attempts,
                     error="Worker restarted. Native session and workspace retained; explicit Resume is required.")
@@ -839,8 +838,6 @@ class Worker:
 
     async def phase(self, run_id: str, phase: str, spec: dict, plan: Plan,
                     readiness_reminder: bool = False,
-                    active_budget: float | None = None,
-                    prior_active_seconds: float = 0.0,
                     prompt_override: str | None = None):
         is_test_phase = phase in _TEST_PHASES
         run = self.store.get("run", run_id)
@@ -965,39 +962,8 @@ class Worker:
                     await self.runtime.unpause(container)
                     paused = False
                     self.store.transition(run_id, phase_status)
-                if is_test_phase:
-                    # Test-stage budget tracks only test-turn active time.
-                    # active_budget is the REMAINING budget (budget - prior_used); compare
-                    # only against active seconds accrued THIS turn (L4).
-                    _test_budget = active_budget if active_budget is not None else self.config.test_active_seconds
-                    if active >= _test_budget:
-                        charged = self.store.get("run", run_id)["attempts"]
-                        if charged and charged[-1]["id"] == turn_key:
-                            charged[-1].update(ended_at=now(), outcome="test_budget_exhausted",
-                                               active_seconds=active)
-                        self.store.transition(run_id, "testing", attempts=charged)
-                        return "test_budget_exhausted"
-                else:
-                    previous_active = sum(a.get("active_seconds", 0) + a.get("unobserved_active_seconds", 0)
-                                          for a in run["attempts"])
-                    if active + previous_active >= self.config.active_seconds:
-                        # Charge this turn in the same atomic write as the terminal
-                        # status. The `finally` bookkeeping below is lost if the worker
-                        # is killed first, and a resume that cannot see these seconds
-                        # silently grants the whole budget again.
-                        charged = self.store.get("run", run_id)["attempts"]
-                        if charged and charged[-1]["id"] == turn_key:
-                            charged[-1].update(ended_at=now(), outcome="limit_exhausted",
-                                               active_seconds=active)
-                        reserved = sum(a.get("unobserved_active_seconds", 0) for a in run["attempts"])
-                        self.store.transition(run_id, "limit_exhausted", attempts=charged, error=(
-                            f"Cumulative active-time budget exhausted: {active + previous_active:.0f}s used of the "
-                            f"configured active_seconds={self.config.active_seconds}s "
-                            f"({active:.0f}s this turn, {previous_active:.0f}s in earlier turns"
-                            + (f", including {reserved:.0f}s reserved for unobserved execution after an interruption"
-                               if reserved else "")
-                            + "). Raise active_seconds in configuration, restart the worker, then resume."))
-                        return "limit_exhausted"
+                # Time is measured continuously but no budget limit is enforced;
+                # turns run until the harness finishes or is cancelled.
                 if read_task.done() and read_task.exception():
                     raise read_task.exception()
             await read_task
@@ -1009,6 +975,10 @@ class Worker:
                 if current.get("error"):
                     failure.terminal = current.get("error_terminal")
                 raise failure
+            # On AgentCore the turn's changes are still in the microVM; a turn whose
+            # workspace never arrives here has not finished.
+            activity = "copying the workspace back from the runtime"
+            await self.runtime.collect(container)
             if phase == "clarify":
                 if pending:
                     raise RuntimeError("Clarification turn ended with unanswered questions; readiness is unverified.")
@@ -1535,7 +1505,6 @@ class Worker:
                           evaluated_round} for review_harness_tests and callers.
         """
         fix_rounds = self.config.test_fix_rounds
-        budget = self.config.test_active_seconds
         run = self.store.get("run", run_id)
         root = self.run_root(run)
         workspace = root / "workspace"
@@ -1552,19 +1521,20 @@ class Worker:
         evaluated_round: int | None = None
         last_verified_round: int | None = None  # set after each successful verification
 
+        # Active time is measured for display; no limit is enforced.
         def _active():
             r = self.store.get("run", run_id)
             return sum(a.get("active_seconds", 0) for a in r["attempts"]
                        if a.get("phase") in _TEST_PHASES)
 
-        def _remaining():
-            return max(0.0, budget - _active())
+        # Round number reported by test_progress events (a list so closures can set it).
+        _current_round = [0]
 
         # ── W2: Stage entry persisted in run["test_stages"] ────────────────────
         stage_entry: dict = {
             "spec_version": spec_version,
             "status": "testing",
-            "budget_seconds": budget,
+            "started_at": now(),
             "used_seconds": 0,
             "rounds": [],
             "lock": None,
@@ -1572,6 +1542,7 @@ class Worker:
             "evaluated_round": None,
             "stop_reason": None,
             "review": None,
+            "current": None,
         }
 
         def _persist_stage(status: str | None = None) -> None:
@@ -1589,11 +1560,41 @@ class Worker:
                 stages[idx] = dict(stage_entry)
             self.store.update("run", run_id, test_stages=stages)
 
+        def _emit_progress(step: str, **data) -> None:
+            """Persist a test_progress event and update stage_entry["current"]."""
+            event_data = {
+                "step": step,
+                "spec_version": spec_version,
+                "round": _current_round[0],
+                **data,
+            }
+            # Clear current when the stage stops; otherwise record latest data + timestamp.
+            if step == "stopped":
+                stage_entry["current"] = None
+            else:
+                stage_entry["current"] = {**event_data, "at": now()}
+            _persist_stage()
+            self.store.event(id_, "test_progress", event_data, run_id)
+
+        def _make_on_check(total: int):
+            """Return a callback that emits one "check" event per finished check."""
+            counter = [0]
+            def on_check(entry: dict) -> None:
+                counter[0] += 1
+                seconds = max(0.0, (entry.get("ended_at") or 0.0) - (entry.get("started_at") or 0.0))
+                _emit_progress("check",
+                    index=counter[0], total=total,
+                    check_id=entry.get("evidence_id") or entry.get("id", "?"),
+                    status=entry.get("status", "?"),
+                    seconds=float(seconds))
+            return on_check
+
         def _make_stop(code: str, message: str, detail: str | None = None) -> dict:
             s: dict = {"code": code, "message": message}
             if detail is not None:
                 s["detail"] = detail
             stage_entry["stop_reason"] = s
+            _emit_progress("stopped", code=code, message=message)
             return s
 
         def _test_info() -> dict:
@@ -1640,82 +1641,14 @@ class Worker:
 
         _persist_stage()
 
-        # R2-1: If the budget is already spent on entry (resume scenario), do not dispatch
-        # another turn.  With a lock, re-verify once and report budget_exhausted (rated).
-        # Without a lock, report budget_exhausted_no_manifest (accuracy/tests 0).
-        if _remaining() <= 0:
-            if skip_write and lock is not None:
-                # Lock exists from a previous session.  Re-verify the workspace once to
-                # get fresh results.
-                manifest_data, _merr = load_manifest(workspace, approved_review=approved_review)
-                _plan_resume, _perr = (
-                    build_plan(workspace, manifest_data, approved_review)
-                    if manifest_data and not _merr else (None, [])
-                )
-                if _plan_resume is not None:
-                    plan = _plan_resume
-                    _prior_rounds = stage_entry.get("rounds", [])
-                    _prior_round_nums = [
-                        r.get("number", 0) for r in _prior_rounds
-                        if r.get("verification") is not None
-                        or r.get("outcome") in ("tests_written", "all_passed", "rounds_exhausted")
-                    ]
-                    evaluated_round = max(_prior_round_nums) if _prior_round_nums else 0
-                    stage_entry["evaluated_round"] = evaluated_round
-                    _ev_dir = (version_dir / "test-evidence" / run_id[:8]
-                               / ("resume-verify-" + uid()[:6]))
-                    _ev_dir.mkdir(parents=True, exist_ok=True)
-                    _snap = _ev_dir / "snapshot"
-                    await finish_file_operation(copy_tree, workspace, _snap)
-                    immutable(_snap)
-                    try:
-                        verified_results = await CandidateTestRunner(self.config).run(
-                            _snap, plan, _ev_dir / "evidence",
-                            cancellation=lambda: self.cancelled(self.store.get("run", run_id)),
-                            baseline_snapshot=baseline,
-                        )
-                    except Exception as _exc:
-                        stop = _make_stop(
-                            "infrastructure_error",
-                            f"An infrastructure error occurred during resume verification: {_exc}. "
-                            "The evaluation is incomplete; this is not the harness's fault.")
-                        _persist_stage("stopped")
-                        return plan, stop, _test_info()
-                    _failing_resume = _scored_failing(verified_results, plan)
-                    _fail_ids_resume = [ch.get("id", "?") for ch in _failing_resume[:5]]
-                    _eval_label_resume = f"round {evaluated_round}"
-                    stop = _make_stop(
-                        "budget_exhausted",
-                        f"The {budget}-second test budget was already spent on resume; "
-                        f"{len(_failing_resume)} scored check(s) still failing. "
-                        f"Scored the code from {_eval_label_resume}.",
-                        detail=", ".join(_fail_ids_resume))
-                    _persist_stage("complete")
-                    return plan, stop, _test_info()
-            # No lock or no valid manifest: budget_exhausted_no_manifest
-            stop = _make_stop(
-                "budget_exhausted_no_manifest",
-                f"The {budget}-second test budget was already spent on resume before an "
-                "acceptable test manifest existed. Accuracy and Tests are 0.")
-            _persist_stage("stopped")
-            return None, stop, _test_info()
-
         # ── Fix loop ───────────────────────────────────────────────────────────
         for round_num in range(fix_rounds + 1):
+            _current_round[0] = round_num
 
             # ── Write turn (first iteration only, unless resuming) ──────────
             if round_num == 0 and not skip_write:
-                # R2-1: guard — never dispatch a turn when budget is already 0.
-                if _remaining() <= 0:
-                    stop = _make_stop(
-                        "budget_exhausted_no_manifest",
-                        f"The {budget}-second test budget ran out before the write turn "
-                        "could start. Accuracy and Tests are 0.")
-                    _persist_stage("stopped")
-                    return None, stop, _test_info()
-                outcome = await self.phase(run_id, "test", task_spec, None,
-                                           active_budget=_remaining(),
-                                           prior_active_seconds=_active())
+                _emit_progress("turn", kind="write")
+                outcome = await self.phase(run_id, "test", task_spec, None)
                 write_entry: dict = {
                     "number": 0, "kind": "write",
                     "active_seconds": _active(), "outcome": outcome,
@@ -1737,10 +1670,6 @@ class Worker:
                         stop = _make_stop("infrastructure_error",
                             f"{cause} stopped the test stage before any test manifest was "
                             "accepted. The evaluation is incomplete; this is not the harness's fault.")
-                    elif outcome == "test_budget_exhausted":
-                        stop = _make_stop("budget_exhausted_no_manifest",
-                            f"The {budget}-second test budget ran out during the write turn "
-                            "before an acceptable test manifest existed. Accuracy and Tests are 0.")
                     elif outcome == "cancelled":
                         stop = _make_stop("cancelled",
                             "The comparison was cancelled during the write turn; "
@@ -1751,6 +1680,7 @@ class Worker:
                             "Accuracy and Tests are 0.")
                     _persist_stage("stopped")
                     return None, stop, _test_info()
+                stage_entry["current"] = None  # the turn is over; no live step until the next
                 _persist_stage()
 
             # ── Validate manifest ───────────────────────────────────────────
@@ -1771,20 +1701,11 @@ class Worker:
                     return None, stop, _test_info()
 
                 # Repair turn — W5: include full approved spec
-                # R2-1: guard before dispatching repair
-                if _remaining() <= 0:
-                    stop = _make_stop(
-                        "budget_exhausted_no_manifest",
-                        f"The {budget}-second test budget ran out during repair before an "
-                        "acceptable test manifest existed. Accuracy and Tests are 0.")
-                    _persist_stage("stopped")
-                    return None, stop, _test_info()
                 spec_text = _format_approved_spec(approved_review)
                 base_fb = format_repair_feedback(msgs)
                 feedback = base_fb + spec_text if spec_text else base_fb
+                _emit_progress("turn", kind="repair")
                 outcome = await self.phase(run_id, "repair", task_spec, None,
-                                           active_budget=_remaining(),
-                                           prior_active_seconds=_active(),
                                            prompt_override=feedback)
                 repair_entry: dict = {
                     "number": round_num, "kind": "repair",
@@ -1806,10 +1727,6 @@ class Worker:
                         stop = _make_stop("infrastructure_error",
                             f"{cause} stopped the test stage before any test manifest was "
                             "accepted. The evaluation is incomplete; this is not the harness's fault.")
-                    elif outcome == "test_budget_exhausted":
-                        stop = _make_stop("budget_exhausted_no_manifest",
-                            f"The {budget}-second test budget ran out during the repair turn "
-                            "before an acceptable test manifest existed. Accuracy and Tests are 0.")
                     elif outcome == "cancelled":
                         stop = _make_stop("cancelled",
                             f"The comparison was cancelled during repair turn {round_num + 1}; "
@@ -1820,6 +1737,7 @@ class Worker:
                             "Accuracy and Tests are 0.")
                     _persist_stage("stopped")
                     return None, stop, _test_info()
+                stage_entry["current"] = None  # the turn is over; no live step until the next
                 _persist_stage()
                 continue
 
@@ -1833,20 +1751,11 @@ class Worker:
                     _persist_stage("stopped")
                     return None, stop, _test_info()
 
-                # R2-1: guard before dispatching second repair
-                if _remaining() <= 0:
-                    stop = _make_stop(
-                        "budget_exhausted_no_manifest",
-                        f"The {budget}-second test budget ran out during repair before an "
-                        "acceptable test manifest existed. Accuracy and Tests are 0.")
-                    _persist_stage("stopped")
-                    return None, stop, _test_info()
                 spec_text = _format_approved_spec(approved_review)
                 base_fb = format_repair_feedback(issues)
                 feedback = base_fb + spec_text if spec_text else base_fb
+                _emit_progress("turn", kind="repair")
                 outcome = await self.phase(run_id, "repair", task_spec, None,
-                                           active_budget=_remaining(),
-                                           prior_active_seconds=_active(),
                                            prompt_override=feedback)
                 repair_entry = {
                     "number": round_num, "kind": "repair",
@@ -1868,10 +1777,6 @@ class Worker:
                         stop = _make_stop("infrastructure_error",
                             f"{cause} stopped the test stage before any test manifest was "
                             "accepted. The evaluation is incomplete; this is not the harness's fault.")
-                    elif outcome == "test_budget_exhausted":
-                        stop = _make_stop("budget_exhausted_no_manifest",
-                            f"The {budget}-second test budget ran out during the repair turn "
-                            "before an acceptable test manifest existed. Accuracy and Tests are 0.")
                     elif outcome == "cancelled":
                         stop = _make_stop("cancelled",
                             f"The comparison was cancelled during repair turn {round_num + 1}; "
@@ -1882,6 +1787,7 @@ class Worker:
                             "Accuracy and Tests are 0.")
                     _persist_stage("stopped")
                     return None, stop, _test_info()
+                stage_entry["current"] = None  # the turn is over; no live step until the next
                 _persist_stage()
                 continue
 
@@ -1919,11 +1825,13 @@ class Worker:
             temp_snap = evidence_dir / "snapshot"
             await finish_file_operation(copy_tree, workspace, temp_snap)
             immutable(temp_snap)
+            _emit_progress("verify", total=len(plan.checks))
             try:
                 verified_results = await CandidateTestRunner(self.config).run(
                     temp_snap, plan, evidence_dir / "evidence",
                     cancellation=lambda: self.cancelled(self.store.get("run", run_id)),
                     baseline_snapshot=baseline,
+                    on_check=_make_on_check(len(plan.checks)),
                 )
             except Exception as exc:
                 self.store.event(id_, "test_verification_error",
@@ -1953,6 +1861,11 @@ class Worker:
             last_verified_round = round_num
 
             checks_now = verified_results.get("checks", [])
+            _emit_progress("verified",
+                passed=sum(1 for c in checks_now if c.get("status") == "passed"),
+                failed=sum(1 for c in checks_now if c.get("status") == "failed"),
+                errors=sum(1 for c in checks_now if c.get("status") not in ("passed", "failed")))
+
             verify_entry: dict = {
                 "number": round_num,
                 "kind": "write" if round_num == 0 else "fix",
@@ -1977,12 +1890,12 @@ class Worker:
                 evaluated_round = round_num
                 stage_entry["evaluated_round"] = evaluated_round
                 passed_count = sum(1 for c in checks_now if c.get("status") == "passed")
+                verify_entry["outcome"] = "all_passed"
+                stage_entry["rounds"].append(verify_entry)
                 stop = _make_stop("all_passed",
                     f"All {passed_count} scored checks passed in round {round_num}.")
                 self.store.event(id_, "test_stage_all_passed",
                                  {"round": round_num, "total": len(checks_now)}, run_id)
-                verify_entry["outcome"] = "all_passed"
-                stage_entry["rounds"].append(verify_entry)
                 _persist_stage("complete")
                 return plan, stop, _test_info()
 
@@ -1992,13 +1905,13 @@ class Worker:
                 failing_ids = [c.get("id", "?") for c in failing[:5]]
                 self.store.event(id_, "test_stage_rounds_exhausted",
                                  {"round": round_num, "failing": len(failing)}, run_id)
+                verify_entry["outcome"] = "rounds_exhausted"
+                stage_entry["rounds"].append(verify_entry)
                 stop = _make_stop("rounds_exhausted",
                     f"All {fix_rounds} fix rounds were used; {len(failing)} scored check(s) "
                     f"still failed: {', '.join(failing_ids)}. "
                     f"Scored the code from round {round_num}.",
                     detail=", ".join(failing_ids))
-                verify_entry["outcome"] = "rounds_exhausted"
-                stage_entry["rounds"].append(verify_entry)
                 _persist_stage("complete")
                 return plan, stop, _test_info()
 
@@ -2010,7 +1923,6 @@ class Worker:
             for scenario_id, check_ids in review_coverage.items():
                 for cid in (check_ids or []):
                     check_to_scenario[cid] = (scenario_id, approved_scenarios.get(scenario_id, ""))
-            remaining_secs = max(0, int(budget - _active()))
             failing_checks = []
             for c_item in failing:
                 cid = c_item.get("id", "")
@@ -2022,8 +1934,7 @@ class Worker:
                     "log_tail": bounded_log_tail(c_item.get("log") or ""),
                 })
             fix_feedback = format_fix_feedback(
-                failing_checks, list(lock_file_paths),
-                round_num + 1, fix_rounds, remaining_secs)
+                failing_checks, list(lock_file_paths), round_num + 1, fix_rounds)
             # W3: prepend violation notice when locked files were modified
             if round_violations:
                 violation_notice = " ".join(
@@ -2037,25 +1948,8 @@ class Worker:
             stage_entry["rounds"].append(verify_entry)
             _persist_stage()
 
-            # R2-1: guard before fix turn — if budget is 0 at this point, evaluate now.
-            if _remaining() <= 0:
-                evaluated_round = round_num
-                stage_entry["evaluated_round"] = evaluated_round
-                _fail_ids_guard = [ch.get("id", "?") for ch in failing[:5]]
-                _eval_label_guard = f"round {round_num}"
-                stop = _make_stop(
-                    "budget_exhausted",
-                    f"The {budget}-second test budget ran out before fix round "
-                    f"{round_num + 1} of {fix_rounds} could start; "
-                    f"{len(failing)} scored check(s) still failing. "
-                    f"Scored the code from {_eval_label_guard}.",
-                    detail=", ".join(_fail_ids_guard))
-                _persist_stage("complete")
-                return plan, stop, _test_info()
-
+            _emit_progress("turn", kind="fix")
             outcome = await self.phase(run_id, "fix", task_spec, None,
-                                       active_budget=_remaining(),
-                                       prior_active_seconds=_active(),
                                        prompt_override=fix_feedback)
             fix_entry: dict = {
                 "number": round_num, "kind": "fix",
@@ -2087,15 +1981,6 @@ class Worker:
                         f"Scored the code from {_eval_label_infra}; "
                         "this is not the harness's fault.")
                     _persist_stage("complete")  # §14: rated evaluation
-                elif outcome == "test_budget_exhausted":
-                    failing_ids = [c.get("id", "?") for c in failing[:5]]
-                    stop = _make_stop("budget_exhausted",
-                        f"The {budget}-second test budget ran out during fix round "
-                        f"{round_num + 1} of {fix_rounds}; {len(failing)} scenario(s) were "
-                        f"still failing: {', '.join(failing_ids)}. "
-                        f"Scored the code from round {round_num}.",
-                        detail=", ".join(failing_ids))
-                    _persist_stage("complete")
                 elif outcome == "cancelled":
                     stop = _make_stop("cancelled",
                         f"The comparison was cancelled during fix round "
@@ -2108,6 +1993,7 @@ class Worker:
                         f"Scored the code from round {round_num}.")
                     _persist_stage("complete")
                 return plan, stop, _test_info()
+            stage_entry["current"] = None  # the turn is over; no live step until the next
             _persist_stage()
 
         # Fallback (should not be reached)

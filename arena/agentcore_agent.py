@@ -181,6 +181,31 @@ def _home_member(info):
     return info
 
 
+# Rebuildable dependency folders. The host never uses them: it leaves the same folders out
+# when it copies a project in and when it snapshots one (isolation.EXCLUDED).
+_REBUILT = {".venv", ".pydeps", "node_modules", "__pycache__"}
+
+
+def _workspace_filter(workspace: Path):
+    """Leave out of the workspace what the host neither uses nor can unpack."""
+    def keep(info):
+        parts = info.name.split("/")
+        if parts[-1] in _REBUILT:
+            return None
+        # A virtual environment under any other name, recognised as the host does.
+        folder = workspace.joinpath(*parts[1:])
+        if info.isdir() and len(parts) > 1 and (folder / "pyvenv.cfg").is_file() and any(
+                (folder / sub / script).is_file()
+                for sub, script in (("bin", "activate"), ("Scripts", "activate.bat"))):
+            return None
+        # The host's data filter refuses links to absolute paths, which would fail the whole
+        # extraction there; they point into this microVM and mean nothing on the host.
+        if (info.issym() or info.islnk()) and info.linkname.startswith("/"):
+            return None
+        return info
+    return keep
+
+
 def _result_archive(workspace: Path, home: Path, read_only: bool) -> bytes | None:
     """Pack what the host installs after this turn.
 
@@ -193,7 +218,7 @@ def _result_archive(workspace: Path, home: Path, read_only: bool) -> bytes | Non
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         if not read_only:
-            tf.add(str(workspace), arcname="workspace")
+            tf.add(str(workspace), arcname="workspace", filter=_workspace_filter(workspace))
         # HOME carries the harness session state (SQLite databases, provider caches)
         # that a resumed turn needs. Caches are regenerable, so leave them behind.
         if home.is_dir():

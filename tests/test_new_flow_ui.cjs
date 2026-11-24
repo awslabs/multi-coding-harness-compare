@@ -184,7 +184,7 @@ console.log("7. Table shows test-fail-cause with test_stop_reason.message — pa
 }
 console.log("8. Table: no test-fail-cause when test_stop_reason is null — passed");
 
-// ── 9. testStageSection: budget used + budget total shown ────────────────────
+// ── 9. testStageSection: time-spent row shown (no longer shows a budget ceiling) ───────────────────
 {
   const stopReason = {code: "budget_exhausted", message: "Test stage budget exhausted after 3 rounds."};
   const run = makeRun({
@@ -201,20 +201,18 @@ console.log("8. Table: no test-fail-cause when test_stop_reason is null — pass
   // Set current in context to give limits, then call testStageSection(run)
   vm.runInContext(`current = ${JSON.stringify(cmp)};`, context);
   const html = vm.runInContext(`testStageSection(${JSON.stringify(run)})`, context);
-  // Budget used = 1200+800+400 = 2400s = 40m; total = 3600s = 60m (1h)
+  // Time spent = 1200+800+400 = 2400s = 40m (evaluating excluded)
   assert.match(html, /evidence-row/);
   assert.match(html, /Test stage/);
-  assert.match(html, /Budget:/);
-  // Should show time values (40m used, 60m/1h total)
-  assert.match(html, /used of/);
+  // New label: Time spent (no budget ceiling)
+  assert.match(html, /Time spent:/);
+  assert.doesNotMatch(html, /Budget:/);
+  assert.doesNotMatch(html, /used of/);
   // The stop reason message should appear
   assert.match(html, /Test stage budget exhausted after 3 rounds/);
-  // Evaluating phase must be excluded from budget
-  // (If it were included: 2400+999=3399s; if excluded: 2400s. We can't assert exact seconds
-  //  without knowing duration(), but we CAN assert the class is set for failure.)
   assert.match(html, /test-stage-stop-reason/);
 }
-console.log("9. testStageSection: budget row, stop-reason message, test-stage-stop-reason class — passed");
+console.log("9. testStageSection: time-spent row, stop-reason message, test-stage-stop-reason class — passed");
 
 // ── 10. testStageSection: locked files shown ────────────────────────────────
 {
@@ -293,8 +291,9 @@ console.log("12. testStageSection: returns '' when test_stop_reason is null — 
   vm.runInContext(`current = ${JSON.stringify(cmp)}; logs = []; testReviewSignature = ""; renderTestReview();`, context);
   const html = nodes.get("test-review").innerHTML;
   assert.match(html, /Each harness writes and runs its own test suite/);
-  assert.match(html, /active time budget/);
-  assert.match(html, /excluding test-agent review time/);
+  // active time budget sentence was removed (no time limits)
+  assert.doesNotMatch(html, /active time budget/);
+  assert.doesNotMatch(html, /excluding test-agent review time/);
   // must NOT show legacy "shared planner is writing"
   assert.doesNotMatch(html, /shared planner is writing executable tests/);
 }
@@ -390,15 +389,16 @@ console.log("16. Panel shows review-agent failure strip from test_stages.review 
   const cmp = makeComparison({});
   vm.runInContext(`current = ${JSON.stringify(cmp)};`, context);
   const html = vm.runInContext(`testStageSection(${JSON.stringify(run)})`, context);
-  // Budget must come from test_stages entry (2200s = 36m 40s), not from attempts (800s = 13m 20s)
-  assert.match(html, /Budget:/);
-  assert.match(html, /used of/);
+  // Time spent must come from test_stages entry (2200s = 36m 40s), not from attempts (800s = 13m 20s)
+  assert.match(html, /Time spent:/);
+  assert.doesNotMatch(html, /Budget:/);
+  assert.doesNotMatch(html, /used of/);
   // Should NOT show 13m (from attempts sum of 800s)
   assert.doesNotMatch(html, /13m/);
   // Should show something around 36m (from 2200s)
   assert.match(html, /36m/);
 }
-console.log("17. U1: testStageSection uses used_seconds from test_stages entry — passed");
+console.log("17. U1: testStageSection uses used_seconds from test_stages entry as Time spent — passed");
 
 // ── 18. U1: testStageSection shows rounds from test_stages ─────────────────────
 {

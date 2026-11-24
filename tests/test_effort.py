@@ -98,6 +98,26 @@ class CatalogueEffortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((model["efforts"], model["default_effort"]), (["low", "max"], "low"))
 
 
+    async def test_kiro_catalogue_keeps_kiro_3_on_the_v2_engine(self):
+        from arena import model_probe
+
+        async def call(method, params, timeout=None):
+            if method == "session/new":
+                return {"models": {"currentModelId": "auto", "availableModels": [
+                    {"modelId": "auto", "name": "Auto"}, {"modelId": "claude-sonnet-5", "name": "Sonnet 5"}]}}
+            return {}
+
+        rpc = Mock(call=call, notify=AsyncMock(), close=AsyncMock())
+        for reported, engine in (("kiro-cli 3.5.0", ["--agent-engine", "v2"]), ("kiro-cli 2.21.3", [])):
+            with self.subTest(reported=reported), \
+                 patch("arena.model_probe.version", AsyncMock(return_value=reported)), \
+                 patch("arena.model_probe.RPC") as constructor:
+                constructor.return_value.start = AsyncMock(return_value=rpc)
+                models = (await model_probe.discover("kiro"))["models"]
+                self.assertEqual(constructor.call_args.args[0], ["kiro-cli", "acp", *engine])
+                self.assertEqual([(m["id"], m["is_default"]) for m in models],
+                                 [("auto", True), ("claude-sonnet-5", False)])
+
 class AdapterEffortTests(unittest.IsolatedAsyncioTestCase):
     async def test_claude_passes_effort_to_the_sdk(self):
         from arena.adapters.claude import ClaudeAdapter

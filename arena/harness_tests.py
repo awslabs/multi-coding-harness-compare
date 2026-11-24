@@ -931,7 +931,6 @@ def format_fix_feedback(
     locked_paths: list[str],
     round_k: int,
     total_rounds: int,
-    budget_remaining_seconds: int,
 ) -> str:
     """Format feedback for a fix turn (verified checks have failures).
 
@@ -939,8 +938,7 @@ def format_fix_feedback(
         id, scenario_id, scenario_title, command, exit_code, counts, log_tail
     """
     lines = [
-        f"FIX REQUIRED (round {round_k} of {total_rounds}) — "
-        f"approximately {budget_remaining_seconds} seconds of test budget remaining."
+        f"FIX REQUIRED (round {round_k} of {total_rounds})."
     ]
     lines.append("")
     lines.append("FAILING CHECKS (from the application's isolated sandbox re-run):")
@@ -968,8 +966,7 @@ def format_fix_feedback(
     lines.append("")
     lines.append(
         "Fix the IMPLEMENTATION to make the failing checks pass. "
-        "Do not change, delete, or weaken locked test files — the application will restore them. "
-        "The test budget counts only your active time (not sandbox re-runs or waiting)."
+        "Do not change, delete, or weaken locked test files — the application will restore them."
     )
     return "\n".join(lines)
 

@@ -1,5 +1,40 @@
 # Changelog
 
+## v1.4.0 — 2026-11-23
+
+For full details see [docs/releases/v1.4.0.md](docs/releases/v1.4.0.md).
+
+### Added
+
+- **Status on demand.** Each slot panel has a **Status** button that says what the harness is doing: the
+  current turn or test round and how long it has run, the check being verified, and the latest commands, file
+  edits and tools. **Summarize** asks the judge model for a few sentences. The app never messages the harness.
+  API: `GET /api/runs/{run_id}/status`, and `POST` for the summary.
+- **Test-stage progress.** The panel shows each test-stage step live: the round and turn, the app's
+  verification check by check, the totals and the stop reason (`test_progress` events).
+
+### Changed
+
+- **No time limits on coding or testing.** `active_seconds` and `test_active_seconds` are removed with
+  `limit_exhausted`, `test_budget_exhausted` and the `budget_exhausted*` stop reasons; fix-turn prompts no
+  longer state a remaining budget. A `config.toml` that still sets them loads, and the values are ignored. On
+  AgentCore each turn's command timeout is the AWS maximum, 3600 s, unless `command_timeout` lowers it.
+
+### Fixed
+
+- AgentCore: a harness that created a `.venv` in the workspace lost all of its work. The microVM leaves
+  rebuildable folders and links to absolute paths out of the workspace it returns, the Mac skips links it would
+  refuse instead of failing the copy, and a failed transfer now blocks the turn with "Workspace transfer from
+  the AgentCore microVM failed…" instead of being logged and ignored.
+- 1.3.0 charged test-stage turns to the 30-minute development budget, so a follow-up could stop a slot with
+  "Cumulative active-time budget exhausted".
+- Kiro 3.x: the new-comparison form's Kiro model list was empty, because model discovery ran Kiro's V3 engine.
+
+### Upgrading
+
+- Stop the services, pull, and run `./bootstrap.sh --start`. No AgentCore redeploy is needed.
+- Optionally delete `active_seconds` and `test_active_seconds` from `config.toml`.
+
 ## v1.3.0 — 2026-11-20
 
 For full details see [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md).

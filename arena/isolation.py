@@ -108,7 +108,9 @@ def immutable(root: Path):
 def make_writable(root: Path):
     root.chmod(0o755)
     for item in root.rglob("*"):
-        item.chmod(0o755 if item.is_dir() or os.access(item, os.X_OK) else 0o644)
+        # chmod follows links, so a broken one raises; a target in this tree gets its own turn.
+        if not item.is_symlink():
+            item.chmod(0o755 if item.is_dir() or os.access(item, os.X_OK) else 0o644)
 
 
 def patch(baseline: Path, candidate: Path, destination: Path):

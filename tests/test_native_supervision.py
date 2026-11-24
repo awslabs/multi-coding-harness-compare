@@ -577,34 +577,6 @@ print(json.dumps({'type':'turn_complete','data':{}}), flush=True)
         self.assertEqual(await asyncio.gather(*tasks), ["cancelled", "implemented", "implemented"])
         self.assertFalse(self.w.runtime.jobs)
 
-    async def test_exhausted_active_budget_is_charged_atomically_and_names_the_limit(self):
-        # A worker killed before the `finally` bookkeeping must not lose this
-        # turn's seconds: a resume that cannot see them grants the budget again.
-        self.w.config.active_seconds = 1
-        committed = {}
-        original = self.w.store.transition
-
-        def transition(run_id, status, at=None, **fields):
-            if status == "limit_exhausted":
-                committed[run_id] = fields
-            return original(run_id, status, at=at, **fields)
-
-        with patch.object(self.w.store, "transition", side_effect=transition):
-            self.assertEqual(await self.start(self.runs[0]), "limit_exhausted")
-        fields = committed[self.runs[0]["id"]]
-        charged = fields["attempts"][-1]
-        self.assertEqual(charged["outcome"], "limit_exhausted")
-        self.assertGreater(charged["active_seconds"], 0)
-        self.assertIsNotNone(charged["ended_at"])
-        self.assertIn("active_seconds=1", fields["error"])
-        current = self.w.store.get("run", self.runs[0]["id"])
-        self.assertEqual(current["status"], "limit_exhausted")
-        # This is exactly the sum `phase` uses as previous_active on a resume.
-        self.assertGreaterEqual(
-            sum(a.get("active_seconds", 0) + a.get("unobserved_active_seconds", 0)
-                for a in current["attempts"]), self.w.config.active_seconds)
-        self.assertFalse(self.w.runtime.jobs)
-
     async def test_resource_failure_remains_failure_and_closes_attempt(self):
         self.w.config.memory = "1k"
         outcome = await self.start(self.runs[0])

@@ -23,6 +23,7 @@ from .auth import access_token
 from .models import ModelCatalogue
 from .judge_models import JudgeModelCatalogue
 from .test_review import DEFAULT_TEST_COVERAGE, TestCoverage
+from . import run_status as _run_status
 
 
 _CONFIG_CHOICES = Literal["default", "overrides", "none"]
@@ -175,7 +176,7 @@ def create_app() -> FastAPI:
         await catalogue.close()
         await judge_catalogue.close()
 
-    app = FastAPI(title="multi-coding-harness-compare", version="1.3.0", lifespan=lifespan)
+    app = FastAPI(title="multi-coding-harness-compare", version="1.4.0", lifespan=lifespan)
     app.state.service = service
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
     static = Path(__file__).parent / "static"
@@ -253,7 +254,7 @@ def create_app() -> FastAPI:
                 "artifact_readiness": readiness(service.storage),
                 "repository_roots": config.repository_roots,
                 "limits": {**{k: getattr(config, k) for k in
-                           ("active_seconds", "check_seconds", "max_turns", "memory")},
+                           ("check_seconds", "max_turns", "memory")},
                            "enforcement": ("sampled RSS and process count; no CPU quota"
                                if config.runtime == "native"
                                else "AgentCore microVM session limits")},
@@ -397,6 +398,25 @@ def create_app() -> FastAPI:
     @app.post("/api/runs/{id}/resume")
     def resume_run(id: str):
         return service.retry(id)
+
+    @app.get("/api/runs/{id}/status")
+    def run_status_get(id: str):
+        try:
+            return _run_status.snapshot(service.store, id)
+        except KeyError:
+            raise HTTPException(404, "Run not found")
+
+    @app.post("/api/runs/{id}/status")
+    async def run_status_post(id: str):
+        try:
+            snap = _run_status.snapshot(service.store, id)
+        except KeyError:
+            raise HTTPException(404, "Run not found")
+        try:
+            explanation = await _run_status.explain(config, snap)
+            return {**snap, "explanation": explanation}
+        except Exception as exc:
+            return {**snap, "explanation_error": str(exc) or type(exc).__name__}
 
     @app.get("/api/comparisons/{id}/test-review/attempts/{index}")
     def test_review_attempt(id: str, index: int):

@@ -8,7 +8,7 @@ Covers:
   - build_plan: compile_reviewed_tests integration, alignment/quality issues,
     unknown scenario_ids, focused cardinality, placeholder commands
   - create_lock / enforce_lock: modified/deleted/replaced files, restoration
-  - format_repair_feedback / format_fix_feedback: content, budget, round info
+  - format_repair_feedback / format_fix_feedback: content, round info, no time budget
   - review_harness_tests: structured output validation (every scenario once,
     rating values, verdict consistency, evidence naming, unknown ids), failure mapping
   - assess_accuracy / assess_tests with ratings: effective score, criterion met only
@@ -16,7 +16,7 @@ Covers:
   - evaluate_candidate no_manifest_reason: score 0 (not incomplete)
   - prompts: write_tests prompt content (scenarios, task, manifest schema,
     fix-implementation rule, lock notice, remaining budget)
-  - Config: test_active_seconds, test_fix_rounds validated
+  - Config: test_fix_rounds validated; the removed time limits are ignored
 """
 import asyncio
 import hashlib
@@ -587,8 +587,7 @@ class FeedbackFormattingTests(unittest.TestCase):
             }
         ]
         text = format_fix_feedback(
-            checks, ["tests/test_foo.py"], round_k=1, total_rounds=2,
-            budget_remaining_seconds=3200
+            checks, ["tests/test_foo.py"], round_k=1, total_rounds=2
         )
         self.assertIn("S1-check", text)
         self.assertIn("S1", text)
@@ -599,22 +598,22 @@ class FeedbackFormattingTests(unittest.TestCase):
     def test_fix_feedback_mentions_locked_files(self):
         text = format_fix_feedback(
             [], ["tests/test_foo.py", "tests/conftest.py"],
-            round_k=1, total_rounds=2, budget_remaining_seconds=3000
+            round_k=1, total_rounds=2
         )
         self.assertIn("tests/test_foo.py", text)
         self.assertIn("tests/conftest.py", text)
         self.assertIn("lock", text.lower())
 
-    def test_fix_feedback_shows_round_and_budget(self):
+    def test_fix_feedback_shows_the_round_and_no_time_budget(self):
         text = format_fix_feedback(
-            [], [], round_k=2, total_rounds=2, budget_remaining_seconds=1500
+            [], [], round_k=2, total_rounds=2
         )
-        self.assertIn("2", text)
-        self.assertIn("1500", text)
+        self.assertIn("round 2 of 2", text)
+        self.assertNotIn("budget", text.lower())
 
     def test_fix_feedback_says_fix_implementation(self):
         text = format_fix_feedback(
-            [], [], round_k=1, total_rounds=2, budget_remaining_seconds=100
+            [], [], round_k=1, total_rounds=2
         )
         lower = text.lower()
         self.assertIn("implementation", lower)
@@ -923,25 +922,20 @@ class EvaluateCandidateNoManifestTests(unittest.TestCase):
 # ── Config validation tests ───────────────────────────────────────────────────
 
 class ConfigTestStageTests(unittest.TestCase):
-    def test_default_test_active_seconds(self):
-        config = Config()
-        self.assertEqual(config.test_active_seconds, 3600)
+    def test_a_config_that_still_sets_the_removed_time_limits_loads(self):
+        from arena.config import resolve_config
+        with tempfile.TemporaryDirectory() as td:
+            config, _ = resolve_config(Path(td) / "config.toml", Path(td) / "deploy.properties",
+                                       text="active_seconds = 1800\ntest_active_seconds = 3600\n")
+        self.assertFalse(hasattr(config, "active_seconds") or hasattr(config, "test_active_seconds"))
 
     def test_default_test_fix_rounds(self):
         config = Config()
         self.assertEqual(config.test_fix_rounds, 2)
 
-    def test_custom_test_active_seconds(self):
-        config = Config(test_active_seconds=1800)
-        self.assertEqual(config.test_active_seconds, 1800)
-
     def test_custom_test_fix_rounds(self):
         config = Config(test_fix_rounds=5)
         self.assertEqual(config.test_fix_rounds, 5)
-
-    def test_test_active_seconds_must_be_positive(self):
-        with self.assertRaises(Exception):
-            Config(test_active_seconds=0)
 
     def test_test_fix_rounds_zero_is_allowed(self):
         config = Config(test_fix_rounds=0)
@@ -1027,23 +1021,21 @@ class WriteTestsPromptTests(unittest.TestCase):
         prompt = repair_tests_prompt(self._task(), self._review(), ["err"], round_k=1)
         self.assertIn("lock", prompt.lower())
 
-    def test_fix_tests_prompt_contains_budget(self):
+    def test_fix_tests_prompt_mentions_no_time_budget(self):
         prompt = fix_tests_prompt(
             self._task(), self._review(),
             failing_checks=[],
             locked_paths=[],
-            round_k=1, total_rounds=2,
-            budget_remaining_seconds=3200
+            round_k=1, total_rounds=2
         )
-        self.assertIn("3200", prompt)
+        self.assertNotIn("budget", prompt.lower())
 
     def test_fix_tests_prompt_says_fix_implementation(self):
         prompt = fix_tests_prompt(
             self._task(), self._review(),
             failing_checks=[],
             locked_paths=["tests/test_foo.py"],
-            round_k=1, total_rounds=2,
-            budget_remaining_seconds=100
+            round_k=1, total_rounds=2
         )
         lower = prompt.lower()
         self.assertIn("implementation", lower)

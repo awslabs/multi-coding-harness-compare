@@ -320,20 +320,18 @@ class ConfigValidationTests(unittest.TestCase):
         self.assertEqual(c.runtime, "agentcore")
         self.assertTrue(c.agentcore.transfer_s3_uri.startswith("s3://"))
 
-    def test_remote_ceiling_follows_the_active_budget(self):
-        # The remote clock runs while a turn is paused for a human answer, so a
-        # ceiling pinned to 600s killed harnesses that asked a question. It must
-        # track active_seconds, and an explicit command_timeout must not be
-        # clamped by a ceiling computed from a zero budget.
+    def test_remote_ceiling_is_aws_max_by_default(self):
+        # There is no active_seconds budget; each turn runs until the harness
+        # finishes.  The InvokeAgentRuntimeCommand timeout defaults to 3600 s
+        # (AWS max) and is only narrowed by an explicit command_timeout setting.
         from arena.agentcore_sandbox import _effective_command_timeout
-        c = _config()
-        c.active_seconds = 1800
-        self.assertEqual(_effective_command_timeout(c.agentcore, c.active_seconds), 2400)
-        self.assertEqual(_effective_command_timeout(c.agentcore, 0), 600)
-        explicit = _config(command_timeout=2000)
-        self.assertEqual(_effective_command_timeout(explicit.agentcore, 1800), 2000)
-        self.assertEqual(_effective_command_timeout(explicit.agentcore, 0), 600)
-        self.assertEqual(_effective_command_timeout(_config().agentcore, 100_000), 3600)
+        # Default: no command_timeout set → 3600 s.
+        self.assertEqual(_effective_command_timeout(_config().agentcore), 3600)
+        # Explicit command_timeout is respected and clamped.
+        explicit_low = _config(command_timeout=2000)
+        self.assertEqual(_effective_command_timeout(explicit_low.agentcore), 2000)
+        explicit_high = _config(command_timeout=100_000)
+        self.assertEqual(_effective_command_timeout(explicit_high.agentcore), 3600)
 
 
 class ExecutionRuntimeDispatchTests(unittest.TestCase):
@@ -918,6 +916,153 @@ class ClarifySessionStateTests(unittest.IsolatedAsyncioTestCase):
         from arena.adapters.common import session_missing
         self.assertTrue(session_missing(RuntimeError(
             '{"code": -32600, "message": "no rollout found for thread id 01a1455f"}')))
+
+
+class WorkspaceTransferTests(unittest.IsolatedAsyncioTestCase):
+    """A harness's virtual environment must not stop its workspace reaching the host."""
+
+    def _names(self, data):
+        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+            return set(tf.getnames())
+
+    def _vm_workspace(self, workspace):
+        for rel, text in {"app.py": "print('ok')", "pkg/__init__.py": "", "pkg/__pycache__/m.pyc": "",
+                          ".venv/pyvenv.cfg": "home = /usr/bin", "env/pyvenv.cfg": "", "env/bin/activate": "",
+                          "notes/pyvenv.cfg": "not an environment", "node_modules/x/index.js": "",
+                          ".git/HEAD": "ref: refs/heads/main", ".mchc-tests.json": "{}"}.items():
+            (workspace / rel).parent.mkdir(parents=True, exist_ok=True)
+            (workspace / rel).write_text(text)
+        (workspace / ".venv" / "bin").mkdir()
+        os.symlink("/usr/bin/python3", workspace / ".venv" / "bin" / "python3")
+        os.symlink("python3", workspace / ".venv" / "bin" / "python")
+        os.symlink("/usr/bin/python3", workspace / "python")
+        os.symlink("app.py", workspace / "main.py")
+
+    def _tar(self, members):
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            for name, kind, target in members:
+                ti = tarfile.TarInfo(name)
+                if kind == "file":
+                    ti.size = len(target)
+                    tf.addfile(ti, io.BytesIO(target))
+                    continue
+                ti.type = {"symlink": tarfile.SYMTYPE, "fifo": tarfile.FIFOTYPE}[kind]
+                ti.linkname = target or ""
+                tf.addfile(ti)
+        return buf.getvalue()
+
+    async def _install(self, host, data):
+        ac = AgentCore(_config())
+        s3 = Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(data)}
+        with patch.object(AgentCore, "_s3_client", lambda self: s3):
+            await ac._download_workspace(host, "bucket", "key")
+
+    def test_result_leaves_out_environments_dependencies_and_absolute_links(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._vm_workspace(root / "workspace")
+            names = self._names(_result_archive(root / "workspace", root / "home", read_only=False))
+        self.assertTrue({"workspace/app.py", "workspace/main.py", "workspace/pkg/__init__.py",
+                         "workspace/notes/pyvenv.cfg", "workspace/.git/HEAD",
+                         "workspace/.mchc-tests.json"} <= names)
+        for left_out in ("workspace/.venv", "workspace/env", "workspace/node_modules",
+                         "workspace/pkg/__pycache__", "workspace/python"):
+            self.assertFalse(any(n == left_out or n.startswith(left_out + "/") for n in names), left_out)
+
+    async def test_the_host_installs_a_workspace_with_a_virtual_environment(self):
+        with tempfile.TemporaryDirectory() as remote_td, tempfile.TemporaryDirectory() as host_td:
+            remote, host = Path(remote_td), Path(host_td)
+            self._vm_workspace(remote / "workspace")
+            (host / "workspace").mkdir()
+            await self._install(host, _result_archive(remote / "workspace", remote / "home", read_only=False))
+            self.assertEqual((host / "workspace" / ".mchc-tests.json").read_text(), "{}")
+            self.assertEqual((host / "workspace" / "main.py").read_text(), "print('ok')")
+            self.assertFalse((host / "workspace" / ".venv").exists())
+
+    async def test_the_host_drops_links_it_cannot_unpack_and_installs_the_rest(self):
+        data = self._tar([("workspace/app.py", "file", b"print('ok')"),
+                          ("workspace/abs", "symlink", "/usr/bin/python3"),
+                          ("workspace/via-abs", "symlink", "abs"),
+                          ("workspace/out", "symlink", "../../elsewhere"),
+                          ("workspace/pipe", "fifo", None),
+                          ("workspace/same", "symlink", "app.py")])
+        with tempfile.TemporaryDirectory() as td:
+            host = Path(td)
+            (host / "workspace").mkdir()
+            await self._install(host, data)
+            installed = sorted(p.name for p in (host / "workspace").iterdir())
+            self.assertEqual(installed, ["app.py", "same"])
+            self.assertFalse((host / "workspace.incoming").exists())
+
+    async def test_a_broken_leftover_from_a_failed_install_does_not_block_the_next(self):
+        with tempfile.TemporaryDirectory() as td:
+            host = Path(td)
+            (host / "workspace").mkdir()
+            leftover = host / "workspace.incoming" / "workspace" / ".venv" / "bin"
+            leftover.mkdir(parents=True)
+            os.symlink("python3", leftover / "python")
+            await self._install(host, _workspace_tar({".mchc-tests.json": "{}"}))
+            self.assertTrue((host / "workspace" / ".mchc-tests.json").is_file())
+            self.assertFalse((host / "workspace.incoming").exists())
+
+    def test_make_writable_leaves_links_and_their_targets_alone(self):
+        from arena.isolation import make_writable
+        with tempfile.TemporaryDirectory() as td, tempfile.NamedTemporaryFile() as outside:
+            root = Path(td)
+            os.chmod(outside.name, 0o444)
+            os.symlink(outside.name, root / "out")
+            os.symlink("missing", root / "broken")
+            make_writable(root)
+            self.assertEqual(os.stat(outside.name).st_mode & 0o777, 0o444)
+
+    def _collecting(self, result=None, phase="develop", upload_error=None, s3=None):
+        ac = AgentCore(_config())
+        remote = RemoteProcess(Path("/nonexistent"))
+        remote._result, remote._upload_error = result, upload_error
+        remote._set_returncode(0)  # the turn has finished
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        (root / "workspace").mkdir()
+        ac._jobs["arena-r1"] = {"root": root, "phase": phase, "remote": remote}
+        ac._s3_client = lambda: s3 or Mock()
+        return ac, root
+
+    async def test_collect_installs_the_result_once(self):
+        s3 = Mock()
+        s3.get_object.return_value = {"Body": io.BytesIO(_workspace_tar({"app.py": "print('new')"}))}
+        ac, root = self._collecting({"bucket": "b", "key": "k"}, s3=s3)
+        await ac.collect("arena-r1")
+        self.assertEqual((root / "workspace" / "app.py").read_text(), "print('new')")
+        await ac.stop("arena-r1")
+        s3.get_object.assert_called_once()
+
+    async def test_collect_fails_the_turn_when_the_workspace_cannot_be_installed(self):
+        s3 = Mock()
+        s3.get_object.side_effect = [RuntimeError("AccessDenied"),
+                                     {"Body": io.BytesIO(_workspace_tar({"app.py": "print('new')"}))}]
+        ac, root = self._collecting({"bucket": "b", "key": "k"}, s3=s3)
+        with self.assertRaises(HarnessTurnError) as raised:
+            await ac.collect("arena-r1")
+        self.assertTrue(raised.exception.terminal)
+        self.assertIn("Workspace transfer from the AgentCore microVM failed", str(raised.exception))
+        self.assertIn("AccessDenied", str(raised.exception))
+        # stop() tries once more before the result is deleted, so Resume starts from it.
+        await ac.stop("arena-r1")
+        self.assertEqual((root / "workspace" / "app.py").read_text(), "print('new')")
+
+    async def test_collect_fails_a_turn_that_uploaded_nothing(self):
+        ac, _ = self._collecting(upload_error="workspace upload failed: disk full")
+        with self.assertRaisesRegex(HarnessTurnError, "disk full"):
+            await ac.collect("arena-r1")
+        ac, _ = self._collecting(phase="clarify")
+        await ac.collect("arena-r1")  # a clarify turn without session state uploads nothing
+
+    def test_the_microvms_upload_failure_is_kept_for_the_turn(self):
+        remote = RemoteProcess(Path("/nonexistent"))
+        remote._handle_control({"kind": "note", "text": "tools cache root /mnt unusable"})
+        remote._handle_control({"kind": "note", "text": "workspace upload failed: boom"})
+        self.assertEqual(remote._upload_error, "workspace upload failed: boom")
 
 
 # ── In-VM supervisor (agentcore_agent) ───────────────────────────────────────

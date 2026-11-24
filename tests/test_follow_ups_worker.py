@@ -227,6 +227,23 @@ class TestPhaseFollowUpDelivery(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(current.get("follow_ups_delivered"))
         self.assertFalse([e for e in self.w.store.events(self.cid) if e["type"] == "follow_up_delivered"])
 
+    async def test_a_turn_whose_workspace_never_arrives_is_blocked_not_delivered(self):
+        from arena.adapters.common import HarnessTurnError
+        run = self.runs[0]
+        self._record_follow_ups([{"id": "fu-1", "text": "Do X"}])
+        spec = {**self.comparison, **self.w.store.get("comparison", self.cid)}
+        self._setup_runtime()
+        self.w.runtime.collect = AsyncMock(side_effect=HarnessTurnError(
+            "Workspace transfer from the AgentCore microVM failed, so this turn's changes did not "
+            "reach this computer: boom", terminal=True))
+        with patch("arena.worker.initialize_checkout", AsyncMock()):
+            result = await self.w.phase(run["id"], "develop", spec, self.plan)
+        self.assertEqual(result, "blocked")
+        current = self.w.store.get("run", run["id"])
+        self.assertIn("Workspace transfer from the AgentCore microVM failed", current["error"])
+        self.assertFalse(current.get("follow_ups_delivered"))
+        self.w.runtime.stop.assert_awaited()
+
     async def test_a_new_follow_up_restarts_a_running_turn_without_a_version_change(self):
         run = self.runs[0]
 

@@ -63,11 +63,11 @@ class AgentCoreConfig(BaseModel):
         """Absolute path of the durable cache on the sessionStorage mount."""
         return f"{self.workspace_mount.rstrip('/')}/{self.cache_dir.strip('/')}"
 
-    def effective_command_timeout(self, active_seconds: int) -> int:
-        ceiling = min(3600, active_seconds + 600)
+    def effective_command_timeout(self) -> int:
+        """AWS caps each AgentCore turn at 3600 s; command_timeout narrows it."""
         if self.command_timeout is not None:
-            return max(1, min(self.command_timeout, ceiling))
-        return max(1, ceiling)
+            return max(1, min(self.command_timeout, 3600))
+        return 3600
 
 
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
@@ -169,14 +169,11 @@ class Config(BaseModel):
     port: int = 8765
     # Repository selection is deliberately restricted to these roots.
     repository_roots: list[str] = Field(default_factory=lambda: [str(Path.cwd())])
-    active_seconds: int = 1800
+    # Coding and test turns have no time limit; a config.toml that still sets the
+    # removed active_seconds or test_active_seconds loads, and the value is ignored.
     setup_seconds: int = 180
     check_seconds: int = 180
     max_turns: int = 80
-    # Test-stage budget and iteration settings (new harness-written-tests flow).
-    # test_active_seconds is the harness's own active time across all test-stage
-    # turns; it does NOT include review, sandbox runs, or time waiting for answers.
-    test_active_seconds: int = Field(default=3600, gt=0)
     # Maximum number of app-driven follow-up turns after the initial write turn.
     test_fix_rounds: int = Field(default=2, ge=0)
     memory: str = "2g"

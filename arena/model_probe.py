@@ -6,7 +6,7 @@ import json
 import os
 import sys
 
-from .adapters.common import RPC, codex_command, emit
+from .adapters.common import RPC, codex_command, emit, version
 
 
 async def mantle_models(region):
@@ -50,10 +50,14 @@ async def discover(harness):
                       for m in info.get("models", [])]
         return {"models": models, "source": "Claude Code initialization"}
 
-    command = codex_command("app-server") if harness == "codex" else ["kiro-cli", "acp"]
+    if harness == "codex":
+        command = codex_command("app-server")
+    else:
+        from .adapters.kiro import acp_command
+        command = acp_command("kiro-cli", await version("kiro-cli", "--version", timeout=60))
     rpc = await RPC(command, reject_request, ignore_notification).start()
     try:
-        client = {"name": "mchc", "version": "1.3.0"}
+        client = {"name": "mchc", "version": "1.4.0"}
         if harness == "codex":
             await rpc.call("initialize", {"clientInfo": client,
                 "capabilities": {"experimentalApi": True}}, 60)

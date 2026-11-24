@@ -264,8 +264,7 @@ class Native:
         return {"backend": "native", "isolation": "macOS Seatbelt default-deny",
                 "architecture": platform.machine(), **signature,
                 "runtime_id": hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest(),
-                "limits": {"active_seconds": self.config.active_seconds,
-                    "memory": self.config.memory, "pids": self.config.pids,
+                "limits": {"memory": self.config.memory, "pids": self.config.pids,
                     "enforcement": "RSS and descendant count sampled once per second; terminate on excess",
                     "cpu_quota": None, "cpu_note": "macOS native processes have no CPU quota"}}
 
@@ -365,6 +364,9 @@ class Native:
             rows = await asyncio.shield(self.process_scan)
             self.process_snapshot, self.process_snapshot_at = rows, time.monotonic()
         return self.process_snapshot
+
+    async def collect(self, name):
+        """A native turn changes the workspace in place; there is nothing to copy back."""
 
     async def supervise(self, name, force=False):
         job = self.jobs.get(name)

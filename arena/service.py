@@ -346,9 +346,8 @@ class Service:
             "judge": judge, "harnesses": harnesses,
             "planning": planning, "test_coverage": test_coverage,
             "specifications": [], "limits": {
-                k: getattr(self.config, k) for k in ("active_seconds", "setup_seconds", "check_seconds",
-                                                   "max_turns", "memory", "pids",
-                                                   "test_active_seconds", "test_fix_rounds")},
+                k: getattr(self.config, k) for k in ("setup_seconds", "check_seconds",
+                                                   "max_turns", "memory", "pids", "test_fix_rounds")},
         }
         data["test_review"] = new_review(data)
         runs = []
