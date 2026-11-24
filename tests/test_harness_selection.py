@@ -14,7 +14,7 @@ from arena.api import create_app
 from arena.auth import access_token
 from arena.config import Config, HarnessConfig
 from arena.evaluation import Plan, default_plan
-from arena.prompts import for_harness
+from arena.prompts import for_participant
 from arena.service import Service
 from arena.store import now
 from arena.worker import Worker
@@ -178,8 +178,8 @@ def test_clarification_from_scoped_follow_up_cannot_broadcast_excluded_text(work
     assert question["harnesses"] == ["codex"]
     worker.service.answer(question["id"], "Codex private answer")
     current = worker.store.get("comparison", comparison["id"])
-    assert "Codex private answer" in json.dumps(for_harness(current, "codex"))
-    assert "Codex private answer" not in json.dumps(for_harness(current, "claude")["answers"])
+    assert "Codex private answer" in json.dumps(for_participant(current, runs["codex"]))
+    assert "Codex private answer" not in json.dumps(for_participant(current, runs["claude"])["answers"])
     assert _runs(worker, comparison["id"])["claude"]["requested_spec_version"] == 1
 
 
@@ -247,7 +247,7 @@ def test_reenabled_harness_never_receives_previously_skipped_prompt_or_rubric(wo
             assert "Codex first change" in payload
             assert "Codex latest change" in payload
             assert "Kiro excluded instruction" not in payload
-        answers = for_harness(spec, "codex")["answers"]
+        answers = for_participant(spec, codex)["answers"]
         assert current["attempts"][-1]["follow_ups"] == [answer["question_id"] for answer in answers]
         assert current["follow_ups_delivered"] == [answer["question_id"] for answer in answers]
 

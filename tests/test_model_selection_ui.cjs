@@ -121,20 +121,19 @@ vm.runInContext(`
 `, context);
 nodes.get("judge-model").value = "";
 nodes.get("planning-model").value = "";
-// Harness model pickers default to "".
-["claude","codex","kiro"].forEach(h => { if(!nodes.has("model-"+h)) nodes.set("model-"+h, makeNode("model-"+h)); nodes.get("model-"+h).value = ""; });
+// Slot model pickers start on the default model ("").
 assert.equal(vm.runInContext("selectedJudgeModel()", context), null,    "judge_model null");
 assert.equal(vm.runInContext("$('planning-model').value||null", context), null, "planning_model null");
-assert.equal(vm.runInContext("$('model-claude').value||null", context), null,   "model null");
+assert.equal(vm.runInContext("draftSlot('s1').model||null", context), null,   "model null");
 console.log("5. Untouched pickers submit null — passed");
 
 // ── 6. Picked values are submitted ──
 nodes.get("judge-model").value    = "us.anthropic.claude-opus-5";
 nodes.get("planning-model").value = "us.anthropic.claude-sonnet-4-6";
-nodes.get("model-claude").value   = "us.anthropic.claude-sonnet-4-6";
+vm.runInContext("draftSlot('s1').model = 'us.anthropic.claude-sonnet-4-6'", context);
 assert.equal(vm.runInContext("selectedJudgeModel()", context), "us.anthropic.claude-opus-5");
 assert.equal(vm.runInContext("$('planning-model').value||null", context), "us.anthropic.claude-sonnet-4-6");
-assert.equal(vm.runInContext("$('model-claude').value||null", context), "us.anthropic.claude-sonnet-4-6");
+assert.equal(vm.runInContext("draftSlot('s1').model||null", context), "us.anthropic.claude-sonnet-4-6");
 console.log("6. Picked values are submitted — passed");
 
 // ── 7. Model-mismatch warning in renderTable ──

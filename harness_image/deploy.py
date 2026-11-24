@@ -40,7 +40,6 @@ from .iam import (
 )
 from .sources import (
     HARNESS_SOURCES,
-    ResolvedVersion,
     plan_token,
     read_lock,
     resolve,
@@ -399,7 +398,7 @@ class HarnessVersionConfig:
     def __init__(self, props: dict, harness: str):
         prefix = harness.upper()
         self.source = props.get(f"{prefix}_HARNESS_SOURCE") or "pinned"
-        self.version = props.get(f"{prefix}_HARNESS_VERSION") or None
+        self.version = _v.harness_version(props, harness)
         self.cli_path = props.get(f"{prefix}_CLI_PATH") or None
 
 
@@ -416,8 +415,9 @@ def plan(
     """Resolve versions for all harnesses; return plan dict (no AWS calls).
 
     The plan dict contains:
-      harnesses: {harness: {version, uri, integrity, source}}
+      harnesses: {harness: {version, package, uri, integrity, source}}
       token:     approval token (SHA-256 of sorted resolved plan)
+                 only required when any source != "pinned"
     """
     requested = list(harnesses) if harnesses else list(_v.HARNESSES)
     _trusted = frozenset(trusted_hosts) if trusted_hosts else None
@@ -432,6 +432,7 @@ def plan(
             _trusted,
             kiro_url_template,
             hv.cli_path,
+            cfg.data_root,
         )
         resolved.append(rv)
 
@@ -440,6 +441,7 @@ def plan(
         "harnesses": {
             r.harness: {
                 "version": r.version,
+                "package": r.package,
                 "uri": r.uri,
                 "integrity": r.integrity,
                 "source": r.source,
@@ -478,23 +480,16 @@ async def deploy(
         (version_configs[h].source or "pinned") != "pinned"
         for h in requested
     )
+    # Every deploy resolves the configured versions; only non-pinned sources need approval.
+    plan_result = plan(cfg, requested, _props, kiro_url_template=kiro_url_template)
     if needs_approval and not approve_token:
-        plan_result = plan(cfg, requested, _props, kiro_url_template=kiro_url_template)
         raise RuntimeError(
             f"Non-pinned source strategies require --approve TOKEN. "
             f"Run `plan` first and pass --approve {plan_result['token']}")
-
-    if approve_token:
-        plan_result = plan(cfg, requested, _props, kiro_url_template=kiro_url_template)
-        if plan_result["token"] != approve_token:
-            raise RuntimeError(
-                f"Approval token mismatch. Expected {plan_result['token']!r}.")
-        resolved_versions = plan_result["resolved"]
-    else:
-        resolved_versions = [
-            ResolvedVersion(h, _v.pinned_version(h), "", "", "pinned")
-            for h in requested
-        ]
+    if approve_token and plan_result["token"] != approve_token:
+        raise RuntimeError(
+            f"Approval token mismatch. Expected {plan_result['token']!r}.")
+    resolved_versions = plan_result["resolved"]
 
     if dry_run:
         return {
@@ -525,8 +520,8 @@ async def deploy(
         "harnesses": {},
     }
 
-    # Version map for bundle builder
-    version_map = {r.harness: r.version for r in resolved_versions}
+    # What each bundle installs, from the plan
+    resolved_map = {r.harness: r for r in resolved_versions}
     # Integrity map from resolved versions (non-empty for approved non-pinned sources)
     integrity_map = {r.harness: r.integrity for r in resolved_versions if r.integrity}
     # Also merge any locked integrity for harnesses where resolved had empty integrity
@@ -548,7 +543,8 @@ async def deploy(
                 zip_path, staged_info = await asyncio.to_thread(
                     build_bundle,
                     harness, tmp,
-                    version=version_map.get(harness),
+                    version=resolved_map[harness].version,
+                    package=resolved_map[harness].package,
                     kiro_url_template=kiro_url_template,
                     config_snapshot_dir=snap_dir,
                     expected_integrity=integrity_map.get(harness),
@@ -570,7 +566,7 @@ async def deploy(
                 log.info("[%s] skip_build: reusing s3://%s/%s",
                          harness, bucket, bundle_keys[harness])
                 existing = _describe(cfg.data_root)
-                ver = version_map.get(harness) or _v.pinned_version(harness)
+                ver = resolved_map[harness].version
                 uri = existing.get(harness, {}).get("tools_uri")
                 if not uri and ver:
                     key = f"{prefix}/tools/{harness}-{ver}.tar.gz"
@@ -630,6 +626,9 @@ async def deploy(
                 "arn": arn,
                 "id": info.get("agentRuntimeId", runtime_id),
                 "version": info.get("agentRuntimeVersion"),
+                # What the runtime runs, so preflight can tell when deploy.properties moved on
+                "harness_version": resolved_map[harness].version,
+                **({"package": resolved_map[harness].package} if resolved_map[harness].package else {}),
                 "bundle": f"s3://{bucket}/{bundle_keys[harness]}",
                 "qualifier": "DEFAULT",
                 "tools_uri": staged_uris.get(harness),

@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 
+from .participants import addressed_to
+
 TEMPLATE_VERSION = "mandatory-2"
 MANDATORY = """BEGIN MANDATORY EXECUTION INSTRUCTIONS
 
@@ -92,21 +94,20 @@ END MANDATORY TEST INSTRUCTIONS"""
 
 
 def follow_ups(task: dict) -> list[dict]:
-    """The user's follow-ups for a comparison, oldest first, as {"id", "text"}.
+    """The user's follow-ups for a comparison, oldest first, as {"id", "text"} and their recipients.
 
     Read from the shared answers, so the raw store record and the API report agree.
     Records from before follow-ups were marked are recognised by their question.
     """
     return [{"id": a["question_id"], "text": a["answer"],
-             **({"harnesses": a["harnesses"]} if "harnesses" in a else {})}
+             **{key: a[key] for key in ("harnesses", "participant_ids") if key in a}}
             for a in task.get("answers", [])
             if a.get("kind") == "follow_up" or a.get("question") == "User specification revision"]
 
 
-def for_harness(task: dict, harness: str) -> dict:
+def for_participant(task: dict, run: dict) -> dict:
     """Keep routing attached to history so skipped instructions cannot leak on retry."""
-    return {**task, "answers": [a for a in task.get("answers", [])
-                                if "harnesses" not in a or harness in a["harnesses"]]}
+    return {**task, "answers": [a for a in task.get("answers", []) if addressed_to(a, run)]}
 
 
 def effective_prompt(task: dict, phase: str, plan: dict | None = None,

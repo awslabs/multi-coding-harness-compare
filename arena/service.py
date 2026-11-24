@@ -13,7 +13,8 @@ from .evaluation import PLANNING_STALL_SECONDS
 from .evaluation import Plan, plan_quality_issues
 from .isolation import copy_tree, immutable, tree_hash
 from .judge_models import catalogue_fingerprint
-from .prompts import TEMPLATE_VERSION, follow_ups, for_harness
+from .participants import MAX_SLOTS, NAMES, TOO_MANY, addressed_to, participants_of, slot_label
+from .prompts import TEMPLATE_VERSION, follow_ups, for_participant
 from .project_outputs import PROJECT_METADATA, output_marker, output_status, prepare_outputs, publish_output
 from .store import HARNESS_NAMES, TERMINAL, Store, durations, now, uid
 from .telemetry import usage_summary
@@ -36,6 +37,58 @@ def selected_harnesses(value, available=HARNESS_NAMES):
     if len(set(value)) != len(value):
         raise ValueError("Coding harness selections must not contain duplicates.")
     return [h for h in HARNESS_NAMES if h in value]
+
+
+_CONFIG_CHOICES = ("default", "overrides", "none")
+_PARTICIPANT_KEYS = ("harness", "model_id", "effort", "configuration_choice")
+
+
+def legacy_participants(harnesses=None, models=None, efforts=None, configuration_choices=None):
+    """Harness-keyed selections as slots: one per selected harness, in canonical order."""
+    harnesses = selected_harnesses(harnesses)
+    models, efforts, configuration_choices = models or {}, efforts or {}, configuration_choices or {}
+    if set(models) - set(HARNESS_NAMES):
+        raise ValueError("Unknown coding harness in model selections")
+    if set(efforts) - set(HARNESS_NAMES) or set(efforts.values()) - {*EFFORTS, None}:
+        raise ValueError("Unknown coding harness or effort level in effort selections")
+    if set(configuration_choices) - set(HARNESS_NAMES):
+        raise ValueError("Unknown coding harness in configuration_choices")
+    if set(configuration_choices.values()) - set(_CONFIG_CHOICES):
+        raise ValueError("configuration_choices values must be 'default', 'overrides', or 'none'")
+    return [{"harness": h, "model_id": models.get(h), "effort": efforts.get(h),
+             "configuration_choice": configuration_choices.get(h)} for h in harnesses]
+
+
+def selected_participants(value):
+    """Validate slots before creating any records; a harness may fill several slots."""
+    if not isinstance(value, (list, tuple)) or not value:
+        raise ValueError("Select at least one comparison slot.")
+    if len(value) > MAX_SLOTS:
+        raise ValueError(TOO_MANY)
+    for slot, participant in enumerate(value, 1):
+        if not isinstance(participant, dict) or participant.get("harness") not in HARNESS_NAMES:
+            raise ValueError(f"Slot {slot}: choose Claude Code, Codex or Kiro.")
+        prefix = f"Slot {slot} ({NAMES[participant['harness']]}): "
+        if participant.get("effort") not in (*EFFORTS, None):
+            raise ValueError(prefix + f"unknown effort level {participant['effort']!r}")
+        if participant.get("configuration_choice") not in (*_CONFIG_CHOICES, None):
+            raise ValueError(prefix + "configuration_choice must be 'default', 'overrides', or 'none'")
+    return [{key: participant.get(key) for key in _PARTICIPANT_KEYS} for participant in value]
+
+
+def _slot_runs(comparison, runs):
+    """A comparison's runs in slot order."""
+    by_id = {run["id"]: run for run in runs}
+    return [by_id[p["run_id"]] for p in participants_of(comparison, runs)]
+
+
+def _recipients(slots, ids):
+    """Recipients by run ID, and by harness name too while every harness fills one slot."""
+    chosen = [run for run in slots if run["id"] in ids]
+    scope = {"participant_ids": [run["id"] for run in chosen]}
+    if len({run["harness"] for run in slots}) == len(slots):
+        scope["harnesses"] = [run["harness"] for run in chosen]
+    return scope
 
 
 def harness_catalogue_fingerprint(config) -> str:
@@ -204,14 +257,14 @@ class Service:
                validation_plan: dict | None = None, models: dict | None = None,
                judge_model: str | None = None, test_coverage: TestCoverage = DEFAULT_TEST_COVERAGE,
                efforts: dict | None = None, planning_model: str | None = None,
-               configuration_choices: dict | None = None, harnesses: list[str] | None = None):
+               configuration_choices: dict | None = None, harnesses: list[str] | None = None,
+               participants: list[dict] | None = None):
         if not prompt.strip():
             raise ValueError("A development task is required")
-        harnesses = selected_harnesses(harnesses)
+        # The harness-keyed selections apply only without slots; the API refuses both together.
+        participants = (legacy_participants(harnesses, models, efforts, configuration_choices)
+                        if participants is None else selected_participants(participants))
         test_coverage = validate_test_coverage(test_coverage)
-        models = models or {}
-        if set(models) - set(HARNESS_NAMES):
-            raise ValueError("Unknown coding harness in model selections")
         try:
             catalogue_data = self.store.get("system", "model-catalogue")
         except KeyError:
@@ -219,66 +272,53 @@ class Service:
         current_fp = harness_catalogue_fingerprint(self.config)
         fp_matched = catalogue_data.get("fingerprint") == current_fp
         catalogue = catalogue_data.get("harnesses", {})
-        resolved_models = {}
-        for harness in harnesses:
-            chosen = models.get(harness)
+        for slot, participant in enumerate(participants, 1):
+            harness, chosen = participant["harness"], participant["model_id"]
+            prefix = f"Slot {slot} ({NAMES[harness]}): "
             resolved = chosen if chosen is not None else self.config.harnesses[harness].model
             if resolved is not None:
                 if not fp_matched:
                     detail = (f" (from the configured default {_HARNESS_PROPERTY[harness]})"
                               if chosen is None else "")
                     raise ValueError(
-                        f"The model catalog for {harness} is stale or missing{detail}; "
+                        f"{prefix}The model catalog for {harness} is stale or missing{detail}; "
                         "refresh the model list and select again.")
                 model_ids = {m["id"] for m in catalogue.get(harness, {}).get("models", [])}
                 if resolved not in model_ids:
                     if chosen is None:
                         raise ValueError(
-                            f"Model {resolved!r} from the configured default "
+                            f"{prefix}Model {resolved!r} from the configured default "
                             f"{_HARNESS_PROPERTY[harness]} is not in the {harness} model list; "
                             "refresh the model list and select again.")
                     raise ValueError(
-                        f"Unsupported model {resolved!r} for {harness}; "
+                        f"{prefix}Unsupported model {resolved!r} for {harness}; "
                         "refresh the model list and select again.")
-            resolved_models[harness] = resolved
-        efforts = efforts or {}
-        if set(efforts) - set(HARNESS_NAMES) or set(efforts.values()) - {*EFFORTS, None}:
-            raise ValueError("Unknown coding harness or effort level in effort selections")
-        resolved_efforts = {}
-        for harness in harnesses:
             entry = next((m for m in catalogue.get(harness, {}).get("models", [])
-                          if m["id"] == resolved_models[harness]), {})
-            chosen, configured = efforts.get(harness), self.config.harnesses[harness].effort
+                          if m["id"] == resolved), {})
+            chosen, configured = participant["effort"], self.config.harnesses[harness].effort
             supported = entry.get("efforts")
             if chosen and supported is not None and chosen not in supported:
-                raise ValueError(f"{resolved_models[harness]} does not support effort {chosen} for {harness}; "
+                raise ValueError(f"{prefix}{resolved} does not support effort {chosen} for {harness}; "
                                  f"choose one of: {', '.join(supported) or 'none'}")
             # The configured default only applies where the model takes it; otherwise the
             # model's own default, which is what the UI shows for an empty selection.
             if not chosen and configured and supported is not None and configured not in supported:
                 configured = None
-            resolved_efforts[harness] = chosen or configured
+            participant.update(model_id=resolved, effort=chosen or configured,
+                               configuration_choice=participant["configuration_choice"]
+                               or self.config.default_configuration_choice)
         if validation_plan is not None:
             validation_plan = Plan.model_validate(validation_plan).model_dump()
         judge = self.judge_selection(judge_model)
         planning = self.planning_selection(planning_model, judge)
-        # Validate and resolve configuration choices per harness.
-        _VALID_CONFIG_CHOICES = frozenset({"default", "overrides", "none"})
-        configuration_choices = configuration_choices or {}
-        if set(configuration_choices) - set(HARNESS_NAMES):
-            raise ValueError("Unknown coding harness in configuration_choices")
-        if set(configuration_choices.values()) - _VALID_CONFIG_CHOICES:
-            raise ValueError("configuration_choices values must be 'default', 'overrides', or 'none'")
-        resolved_choices = {h: configuration_choices.get(h, self.config.default_configuration_choice)
-                            for h in harnesses}
         id = uid()
         with self.storage.lock("maintenance"), self.storage.lock(id + ".execution"):
-            return self._create_comparison(id, prompt, repository, validation_plan, resolved_models, judge,
-                                           test_coverage, resolved_efforts, planning, resolved_choices, harnesses)
+            return self._create_comparison(id, prompt, repository, validation_plan, participants, judge,
+                                           test_coverage, planning)
 
-    def _create_comparison(self, id, prompt, repository, validation_plan, resolved_models, judge,
-                           test_coverage, resolved_efforts, planning, resolved_choices=None, harnesses=None):
-        harnesses = selected_harnesses(harnesses)
+    def _create_comparison(self, id, prompt, repository, validation_plan, participants, judge,
+                           test_coverage, planning):
+        harnesses = [participant["harness"] for participant in participants]
         at = now()
         root = self.config.root / "comparisons" / id
         baseline = root / "baseline"
@@ -299,7 +339,11 @@ class Service:
             "baseline_sha256": tree_hash(baseline), "status": "queued", "created_at": at,
             "answers": [], "spec_version": 1, "frozen": False, "cancel_requested": False,
             "template_version": TEMPLATE_VERSION, "validation_plan": validation_plan,
-            "models": resolved_models, "efforts": resolved_efforts, "judge": judge, "harnesses": harnesses,
+            # Harness-keyed maps can only describe a comparison with one slot per harness.
+            **({"models": {p["harness"]: p["model_id"] for p in participants},
+                "efforts": {p["harness"]: p["effort"] for p in participants}}
+               if len(set(harnesses)) == len(harnesses) else {}),
+            "judge": judge, "harnesses": harnesses,
             "planning": planning, "test_coverage": test_coverage,
             "specifications": [], "limits": {
                 k: getattr(self.config, k) for k in ("active_seconds", "setup_seconds", "check_seconds",
@@ -308,9 +352,10 @@ class Service:
         }
         data["test_review"] = new_review(data)
         runs = []
-        for harness in harnesses:
-            run = {"id": uid(), "comparison_id": id, "harness": harness, "status": "queued",
-                "requested_model": resolved_models[harness], "requested_effort": resolved_efforts[harness],
+        for slot, participant in enumerate(participants, 1):
+            run = {"id": uid(), "comparison_id": id, "slot": slot, "harness": participant["harness"],
+                "status": "queued",
+                "requested_model": participant["model_id"], "requested_effort": participant["effort"],
                 "session_id": None, "submitted_at": at, "updated_at": at, "spec_version": 1,
                 "requested_spec_version": 1,
                 "cancel_requested": False, "intervals": [{"status": "queued", "start": at, "end": None}],
@@ -318,8 +363,10 @@ class Service:
                 # Per-run configuration choice applied by prepare_home.
                 # Stored explicitly so the choice is visible and immutable even
                 # if the operator later changes HARNESS_CONFIG_DEFAULT_CHOICE.
-                "configuration_choice": (resolved_choices or {}).get(harness, self.config.default_configuration_choice)}
+                "configuration_choice": participant["configuration_choice"]}
             runs.append(run)
+        data["participants"] = [{"slot": run["slot"], "run_id": run["id"], **participant}
+                                for run, participant in zip(runs, participants)]
         output_root = root / "project-outputs" if self.storage.enabled else source
         output_root.mkdir(parents=True, exist_ok=True)
         outputs = prepare_outputs(output_root, data, runs)
@@ -333,7 +380,8 @@ class Service:
                 [("comparison", id, json.dumps(data))]
                 + [("run", run["id"], json.dumps(run)) for run in runs])
         self.store.event(id, "submitted", {"prompt": prompt, "harnesses": harnesses,
-                                           "models": resolved_models, "efforts": resolved_efforts,
+                                           "participants": data["participants"],
+                                           **{key: data[key] for key in ("models", "efforts") if key in data},
                                            "judge": judge, "planning": planning,
                                            "test_coverage": test_coverage,
                                            "baseline_sha256": data["baseline_sha256"]})
@@ -373,10 +421,12 @@ class Service:
             frozen = next((s for s in comparison.get("specifications", [])
                            if s["version"] == run["spec_version"]), None)
             question_spec = {**comparison, "answers": frozen["answers"]} if frozen else comparison
-            participants = comparison.get("harnesses", list(HARNESS_NAMES))
-            addressed_answers = for_harness(question_spec, run["harness"])["answers"]
-            recipients = [h for h in participants
-                          if for_harness(question_spec, h)["answers"] == addressed_answers]
+            slots = _slot_runs(comparison, [json.loads(row[0]) for row in db.execute(
+                "SELECT data FROM objects WHERE kind='run' AND json_extract(data,'$.comparison_id')=?",
+                (run["comparison_id"],)).fetchall()])
+            addressed_answers = for_participant(question_spec, run)["answers"]
+            recipients = [r["id"] for r in slots
+                          if for_participant(question_spec, r)["answers"] == addressed_answers]
             rows = db.execute("SELECT data FROM objects WHERE kind='question'").fetchall()
             fingerprint = re.sub(r"\s+", " ", request["question"].strip().casefold())
             match = None
@@ -387,12 +437,12 @@ class Service:
                 if (q["comparison_id"] == run["comparison_id"] and q["kind"] == "requirement"
                     and q.get("spec_version") == run["spec_version"]
                     and request["kind"] == "requirement" and q["fingerprint"] == fingerprint
-                    and q.get("harnesses", participants) == recipients
+                    and [r["id"] for r in slots if addressed_to(q, r)] == recipients
                     and not q.get("withdrawn") and q["choices"] == request["choices"]
                     and q.get("schema") == request.get("schema")):
                     match = q
             q = match or {"id": uid(), "comparison_id": run["comparison_id"], "kind": request["kind"],
-                "spec_version": run["spec_version"], "harnesses": recipients,
+                "spec_version": run["spec_version"], **_recipients(slots, recipients),
                 "question": request["question"], "choices": request["choices"], "schema": request.get("schema"),
                 "fingerprint": fingerprint, "created_at": now(), "answer": None, "mappings": []}
             q["mappings"].append({"run_id": run["id"], "harness": run["harness"],
@@ -437,11 +487,10 @@ class Service:
             if q["kind"] == "requirement":
                 follow_up = q.get("question") == "User specification revision"
                 entry = {"question_id": q["id"], "question": q["question"], "answer": answer,
-                         "origins": [m["harness"] for m in q["mappings"]]}
+                         "origins": [m["run_id"] for m in q["mappings"]]}
                 if follow_up:
                     entry["kind"] = "follow_up"
-                if "harnesses" in q:
-                    entry["harnesses"] = q["harnesses"]
+                entry.update({key: q[key] for key in ("participant_ids", "harnesses") if key in q})
                 c["answers"].append(entry)
                 if c["frozen"]:
                     c["spec_version"] += 1
@@ -465,7 +514,7 @@ class Service:
                     # Legacy runs need an explicit previous target before the first
                     # selective revision; absence otherwise means the latest version.
                     run.setdefault("requested_spec_version", run["spec_version"])
-                    selected = run["harness"] in q.get("harnesses", HARNESS_NAMES)
+                    selected = addressed_to(q, run)
                     if selected:
                         run["requested_spec_version"] = c["spec_version"]
                         if follow_up:
@@ -482,7 +531,7 @@ class Service:
         if q["kind"] == "requirement" and not follow_up \
                 and (c["status"] in ("complete", "incomplete", "interrupted") or reviewing_saved_code) \
                 and not c["cancel_requested"]:
-            self.queue_continuation(c["id"], q.get("harnesses"))
+            self.queue_continuation(c["id"], q.get("participant_ids"), q.get("harnesses"))
         return q
 
     def review_tests(self, comparison_id: str, review_id: str, *, feedback=None, answers=None,
@@ -594,9 +643,11 @@ class Service:
         self.store.event(comparison_id, "test_review_requested", {"review_id": c["test_review"]["id"]})
         return self.store.detail(comparison_id)
 
-    def queue_continuation(self, comparison_id: str, harnesses=None):
+    def queue_continuation(self, comparison_id: str, participant_ids=None, harnesses=None):
+        scope = {key: value for key, value in (("participant_ids", participant_ids), ("harnesses", harnesses))
+                 if value is not None}
         for run in self.store.detail(comparison_id)["runs"]:
-            if (harnesses is None or run["harness"] in harnesses) \
+            if addressed_to(scope, run) \
                     and run["status"] != "cancelled" and not run["cancel_requested"]:
                 self.queue_run(run)
         self.store.update("comparison", comparison_id, status="queued", cancel_requested=False, ended_at=None)
@@ -633,12 +684,30 @@ class Service:
     _RESCORE = frozenset({"evaluation_queued", "verification_queued"})
 
     def revise(self, comparison_id: str, text: str, validation_plan: dict | None = None,
-               harnesses: list[str] | None = None):
+               harnesses: list[str] | None = None, participant_ids: list[str] | None = None):
         if not text.strip():
             raise ValueError("Revision text is required")
         plan = Plan.model_validate(validation_plan) if validation_plan is not None else None
         c = self.store.detail(comparison_id)
-        harnesses = selected_harnesses(harnesses, [r["harness"] for r in c["runs"]])
+        slots = _slot_runs(c, c["runs"])
+        if participant_ids is not None:
+            run_ids = [r["id"] for r in slots]
+            if not isinstance(participant_ids, (list, tuple)) or not participant_ids:
+                raise ValueError("Select at least one comparison slot.")
+            if any(not isinstance(i, str) or i not in run_ids for i in participant_ids):
+                raise ValueError("Select only slots participating in this comparison.")
+            if len(set(participant_ids)) != len(participant_ids):
+                raise ValueError("Slot selections must not contain duplicates.")
+            recipients = participant_ids
+        elif harnesses is not None:
+            harnesses = selected_harnesses(harnesses, [r["harness"] for r in slots])
+            for harness in harnesses:
+                if [r["harness"] for r in slots].count(harness) > 1:
+                    raise ValueError(f"This comparison has more than one {NAMES[harness]} slot; "
+                                     "choose the slots with participant_ids.")
+            recipients = [r["id"] for r in slots if r["harness"] in harnesses]
+        else:
+            recipients = [r["id"] for r in slots]
         if c["status"] in ("archiving", "storage_failed", "archive_queued", "restoring"):
             raise ValueError("Artifact transfer must finish before revising the comparison.")
         if c["status"] in self._RESCORE:
@@ -646,7 +715,7 @@ class Service:
         q = {"id": uid(), "comparison_id": comparison_id, "kind": "requirement",
              "question": "User specification revision", "choices": [], "schema": None,
              "fingerprint": uid(), "answer": None, "mappings": [], "created_at": now(),
-             "harnesses": harnesses}
+             **_recipients(slots, recipients)}
         self.store.put("question", q)
         self.answer(q["id"], text, plan)
         return self.store.detail(comparison_id)
@@ -924,7 +993,10 @@ class Service:
                 for r in c["runs"])
         if self.storage.enabled and c["status"] in ("archiving", "storage_failed", "archive_queued", "restoring"):
             c["comparison_complete"] = False
+        c["participants"] = [{**p, "label": slot_label(p)} for p in participants_of(c, c["runs"])]
+        slots = {p["run_id"]: p for p in c["participants"]}
         c["material_differences"] = [{
+            "slot": slots[r["id"]]["slot"], "label": slots[r["id"]]["label"],
             "harness": r["harness"], "model": r.get("model"), "requested_model": r.get("requested_model"),
             "requested_effort": r.get("requested_effort"),
             "runtime": r.get("runtime"),

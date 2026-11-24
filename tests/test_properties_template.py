@@ -7,8 +7,8 @@ Verified properties:
 - A copy with all placeholders replaced passes preflight.inputs with exit 0
   (nothing missing), and a second run changes nothing (idempotent).
 - No internal "(G" labels in the file.
-- Commented harness-version examples match the pinned versions in
-  harness_image/versions.py.
+- The three harness versions are set (uncommented): they are the defaults
+  harness_image uses when a user's deploy.properties leaves them unset.
 - The commented KIRO_DOWNLOAD_URL example equals the code-default template.
 """
 import re
@@ -107,44 +107,48 @@ class NoInternalLabelsTests(unittest.TestCase):
         )
 
 
-class CommentedVersionsTests(unittest.TestCase):
-    """Commented harness version examples must match pinned versions in harness_image/versions.py."""
+class UncommentedVersionsTests(unittest.TestCase):
+    """Harness version defaults must be UNCOMMENTED in deploy.properties.example
+    and must match what harness_version() returns as the default."""
 
-    def _versions(self):
-        from harness_image.versions import CLAUDE_SDK_VERSION, CODEX_VERSION, KIRO_VERSION
-        return CLAUDE_SDK_VERSION, CODEX_VERSION, KIRO_VERSION
+    def _default_versions(self):
+        from harness_image.versions import harness_version
+        return (harness_version({}, "claude"),
+                harness_version({}, "codex"),
+                harness_version({}, "kiro"))
 
-    def test_commented_claude_version_matches_pinned(self):
+    def test_claude_version_is_uncommented(self):
         template = TEMPLATE.read_text(encoding="utf-8")
-        claude_v, _, _ = self._versions()
-        m = re.search(r"#\s*CLAUDE_HARNESS_VERSION\s*=\s*(\S+)", template)
-        self.assertIsNotNone(m, "Commented CLAUDE_HARNESS_VERSION not found in template")
+        # Must be an uncommented line (not starting with #)
+        m = re.search(r"^CLAUDE_HARNESS_VERSION\s*=\s*(\S+)", template, re.MULTILINE)
+        self.assertIsNotNone(m, "CLAUDE_HARNESS_VERSION must be uncommented in template")
+        claude_v, _, _ = self._default_versions()
         self.assertEqual(
             m.group(1), claude_v,
-            f"CLAUDE_HARNESS_VERSION example {m.group(1)!r} does not match "
-            f"harness_image/versions.py CLAUDE_SDK_VERSION {claude_v!r}",
+            f"CLAUDE_HARNESS_VERSION in template {m.group(1)!r} does not match "
+            f"harness_version default {claude_v!r}",
         )
 
-    def test_commented_codex_version_matches_pinned(self):
+    def test_codex_version_is_uncommented(self):
         template = TEMPLATE.read_text(encoding="utf-8")
-        _, codex_v, _ = self._versions()
-        m = re.search(r"#\s*CODEX_HARNESS_VERSION\s*=\s*(\S+)", template)
-        self.assertIsNotNone(m, "Commented CODEX_HARNESS_VERSION not found in template")
+        m = re.search(r"^CODEX_HARNESS_VERSION\s*=\s*(\S+)", template, re.MULTILINE)
+        self.assertIsNotNone(m, "CODEX_HARNESS_VERSION must be uncommented in template")
+        _, codex_v, _ = self._default_versions()
         self.assertEqual(
             m.group(1), codex_v,
-            f"CODEX_HARNESS_VERSION example {m.group(1)!r} does not match "
-            f"harness_image/versions.py CODEX_VERSION {codex_v!r}",
+            f"CODEX_HARNESS_VERSION in template {m.group(1)!r} does not match "
+            f"harness_version default {codex_v!r}",
         )
 
-    def test_commented_kiro_version_matches_pinned(self):
+    def test_kiro_version_is_uncommented(self):
         template = TEMPLATE.read_text(encoding="utf-8")
-        _, _, kiro_v = self._versions()
-        m = re.search(r"#\s*KIRO_HARNESS_VERSION\s*=\s*(\S+)", template)
-        self.assertIsNotNone(m, "Commented KIRO_HARNESS_VERSION not found in template")
+        m = re.search(r"^KIRO_HARNESS_VERSION\s*=\s*(\S+)", template, re.MULTILINE)
+        self.assertIsNotNone(m, "KIRO_HARNESS_VERSION must be uncommented in template")
+        _, _, kiro_v = self._default_versions()
         self.assertEqual(
             m.group(1), kiro_v,
-            f"KIRO_HARNESS_VERSION example {m.group(1)!r} does not match "
-            f"harness_image/versions.py KIRO_VERSION {kiro_v!r}",
+            f"KIRO_HARNESS_VERSION in template {m.group(1)!r} does not match "
+            f"harness_version default {kiro_v!r}",
         )
 
 

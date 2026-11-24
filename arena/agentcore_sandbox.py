@@ -695,17 +695,69 @@ class AgentCore:
             },
         }
 
+    # ── probe cache helpers ───────────────────────────────────────────────────
+
+    def _probe_cache_key(self, harnesses: list[str] | None) -> str:
+        """Stable cache key: sha256(runtimes-file bytes + harness list + AgentCore config)."""
+        cfg = self.config.agentcore
+        runtimes_file = self.config.root / "agentcore-runtimes.json"
+        runtimes_bytes = runtimes_file.read_bytes() if runtimes_file.is_file() else b""
+        harnesses_key = json.dumps(sorted(harnesses) if harnesses else "all").encode()
+        cfg_key = json.dumps({
+            "region": cfg.region, "profile": cfg.profile,
+            "runtime_name_prefix": cfg.runtime_name_prefix,
+            "transfer_s3_uri": cfg.transfer_s3_uri,
+            "job_root": cfg.job_root, "cache_root": cfg.cache_root,
+            "workspace_mount": cfg.workspace_mount,
+        }, sort_keys=True).encode()
+        return hashlib.sha256(runtimes_bytes + harnesses_key + cfg_key).hexdigest()
+
+    def _load_probe_cache(self, harnesses: list[str] | None, reuse_seconds: int) -> dict | None:
+        """The cached {key, checked_at, result} when it matches and is fresh, else None."""
+        cache_file = self.config.root / "agentcore-probe.json"
+        try:
+            data = json.loads(cache_file.read_text())
+            if data.get("key") != self._probe_cache_key(harnesses):
+                return None
+            if time.time() - float(data.get("checked_at", 0)) > reuse_seconds:
+                return None
+            return data if isinstance(data.get("result"), dict) else None
+        except Exception:
+            return None
+
+    def _save_probe_cache(self, harnesses: list[str] | None, result: dict) -> None:
+        """Write a successful probe result to the cache file."""
+        cache_file = self.config.root / "agentcore-probe.json"
+        try:
+            data = {"key": self._probe_cache_key(harnesses),
+                    "checked_at": time.time(), "result": result}
+            cache_file.write_text(json.dumps(data, indent=2))
+        except Exception:
+            pass
+
     # ── probe ────────────────────────────────────────────────────────────────
 
-    async def probe(self, harnesses: list[str] | None = None) -> dict:
+    async def probe(self, harnesses: list[str] | None = None,
+                    reuse_seconds: int = 0) -> dict:
         """Verify the configured paths are writable in each deployed runtime.
 
         A redeploy can change the command user or the mounts underneath a working
         configuration, which otherwise surfaces as every harness failing a few seconds
         into a comparison. Reports the runtime user and, per path, whether writes,
         file locks (SQLite), and free space are what the layout assumes.
+
+        When reuse_seconds > 0, a previous ok result is returned immediately if
+        agentcore-runtimes.json and the AgentCore config section are unchanged and
+        the result is younger than reuse_seconds.  A deploy rewrites
+        agentcore-runtimes.json, so a deploy always re-probes.
         """
         cfg = self.config.agentcore
+
+        if reuse_seconds > 0:
+            cached = self._load_probe_cache(harnesses, reuse_seconds)
+            if cached is not None:
+                return {**cached["result"], "reused": True, "checked_at": cached["checked_at"]}
+
         paths = [cfg.job_root, cfg.cache_root, cfg.workspace_mount, "/tmp"]
         payload = json.dumps({"paths": paths}).encode()
         command = _build_command(PROBE, payload)
@@ -757,6 +809,8 @@ class AgentCore:
             result["runtimes"][harness] = record
 
         result["ok"] = all(r.get("job_root_writable") for r in result["runtimes"].values())
+        if reuse_seconds > 0 and result.get("ok"):
+            self._save_probe_cache(harnesses, result)
         return result
 
     async def _collect_invoke(self, arn: str, qualifier: str, session_id: str,

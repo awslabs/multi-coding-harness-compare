@@ -14,21 +14,8 @@ from urllib.parse import urlsplit
 from harness_image import versions as _v
 
 _HARNESSES = _v.HARNESSES
-_CODEX_PACKAGE = _v.CODEX_PACKAGE
-_KIRO_VERSION = _v.KIRO_VERSION
-_KIRO_CDN_URL = _v.KIRO_CDN_URL
-_CLAUDE_SDK_REQ = _v.CLAUDE_SDK_REQ
 _ZIP_CEILING = _v.ZIP_CEILING
 _UNZIP_CEILING = _v.UNZIP_CEILING
-
-
-def _staged_version(harness: str) -> str | None:
-    """Pinned version of the harness payload (backward-compat helper)."""
-    return {
-        "codex": _v.CODEX_VERSION,
-        "kiro": _v.KIRO_VERSION,
-        "claude": _v.CLAUDE_SDK_VERSION,
-    }.get(harness)
 
 
 def _parse_s3_uri(uri: str):

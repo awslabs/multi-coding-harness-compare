@@ -136,33 +136,54 @@ class VersionsTests(unittest.TestCase):
         self.assertIn("codex", HARNESSES)
         self.assertIn("kiro", HARNESSES)
 
-    def test_pinned_version_claude(self):
-        from harness_image.versions import pinned_version, CLAUDE_SDK_VERSION
-        self.assertEqual(pinned_version("claude"), CLAUDE_SDK_VERSION)
-
-    def test_pinned_version_codex(self):
-        from harness_image.versions import pinned_version, CODEX_VERSION
-        self.assertEqual(pinned_version("codex"), CODEX_VERSION)
-
-    def test_pinned_version_kiro(self):
-        from harness_image.versions import pinned_version, KIRO_VERSION
-        self.assertEqual(pinned_version("kiro"), KIRO_VERSION)
-
-    def test_version_strings_are_semver_like(self):
-        from harness_image import versions as v
+    def test_default_version_strings_are_semver_like(self):
+        """deploy.properties.example defaults must look like semver versions."""
         import re
+        from harness_image.versions import harness_version
         sem = re.compile(r"^\d+\.\d+\.\d+")
-        self.assertTrue(sem.match(v.CLAUDE_SDK_VERSION))
-        self.assertTrue(sem.match(v.CODEX_VERSION))
-        self.assertTrue(sem.match(v.KIRO_VERSION))
+        for harness in ("claude", "codex", "kiro"):
+            ver = harness_version({}, harness)
+            self.assertIsNotNone(ver, f"harness_version for {harness} should not be None")
+            self.assertTrue(sem.match(ver),
+                            f"harness_version for {harness} = {ver!r} is not semver-like")
 
-    def test_kiro_cdn_url_uses_https(self):
-        from harness_image.versions import KIRO_CDN_URL
-        self.assertTrue(KIRO_CDN_URL.startswith("https://"))
+    def test_kiro_cdn_url_template_uses_https(self):
+        from harness_image.versions import KIRO_CDN_URL_TEMPLATE
+        self.assertTrue(KIRO_CDN_URL_TEMPLATE.startswith("https://"))
+        self.assertIn("{version}", KIRO_CDN_URL_TEMPLATE)
+        self.assertIn("{arch}", KIRO_CDN_URL_TEMPLATE)
 
-    def test_codex_package_includes_linux_arm64(self):
-        from harness_image.versions import CODEX_PACKAGE
-        self.assertIn("linux-arm64", CODEX_PACKAGE)
+    def test_harness_version_props_override_example(self):
+        """Props take precedence over deploy.properties.example defaults."""
+        from harness_image.versions import harness_version
+        result = harness_version({"CODEX_HARNESS_VERSION": "1.99.0"}, "codex")
+        self.assertEqual(result, "1.99.0")
+
+    def test_harness_version_falls_back_to_example(self):
+        """When key is absent from props, falls back to deploy.properties.example."""
+        from harness_image.versions import harness_version
+        result = harness_version({}, "kiro")
+        self.assertIsNotNone(result)
+        self.assertRegex(result, r"^\d+\.\d+\.\d+")
+
+    def test_harness_version_falls_back_to_the_example_only_for_pinned(self):
+        from harness_image.versions import harness_version
+        default = harness_version({}, "kiro")
+        self.assertRegex(default, r"^\d+\.\d+\.\d+$")
+        self.assertEqual(harness_version({"KIRO_HARNESS_SOURCE": "pinned"}, "kiro"), default)
+        self.assertIsNone(harness_version({"KIRO_HARNESS_SOURCE": "latest"}, "kiro"))
+        self.assertEqual(harness_version({"KIRO_HARNESS_SOURCE": "installed",
+                                          "KIRO_HARNESS_VERSION": "3.5.0"}, "kiro"), "3.5.0")
+
+    def test_python_dep_version_reads_lockfile(self):
+        from harness_image.versions import python_dep_version
+        ver = python_dep_version("boto3")
+        self.assertRegex(ver, r"^\d+\.\d+\.\d+")
+
+    def test_python_dep_version_mcp(self):
+        from harness_image.versions import python_dep_version
+        ver = python_dep_version("mcp")
+        self.assertRegex(ver, r"^\d+")
 
 
 # ── sources module ────────────────────────────────────────────────────────────
@@ -278,48 +299,61 @@ class SourcesResolveTests(unittest.TestCase):
             }
         }
 
-    def test_resolve_claude_pinned(self):
+    def test_resolve_claude_installs_the_sdk_that_bundles_the_version(self):
         from harness_image.sources import resolve
-        mock_resp = self._mock_pypi_response("0.2.152")
-        with patch("harness_image.sources._fetch_json", return_value=mock_resp):
-            rv = resolve("claude", "pinned", None)
-        self.assertEqual(rv.version, "0.2.152")
-        self.assertEqual(rv.source, "pinned")
-        self.assertTrue(rv.uri.startswith("https://"))
-        self.assertTrue(rv.integrity.startswith("sha256:"))
+        found = ("2.1.327", "0.2.184", "https://files.pythonhosted.org/c.whl", "sha256:abc")
+        with patch("harness_image.sources._find_sdk_for_cli", return_value=found) as find:
+            rv = resolve("claude", "pinned", "2.1.327")
+        self.assertEqual(find.call_args.args[0], "2.1.327")
+        self.assertEqual((rv.version, rv.package, rv.uri, rv.integrity, rv.source),
+                         ("2.1.327", "claude-agent-sdk==0.2.184", found[2], found[3], "pinned"))
 
-    def test_resolve_claude_explicit_version(self):
+    def test_resolve_claude_latest_takes_the_newest_bundled_version(self):
         from harness_image.sources import resolve
-        mock_resp = self._mock_pypi_response("0.2.100", "bbb")
-        with patch("harness_image.sources._fetch_json", return_value=mock_resp):
-            rv = resolve("claude", "pinned", "0.2.100")
-        self.assertEqual(rv.version, "0.2.100")
+        found = ("2.1.327", "0.2.184", "https://files.pythonhosted.org/c.whl", "sha256:abc")
+        with patch("harness_image.sources._find_sdk_for_cli", return_value=found) as find:
+            rv = resolve("claude", "latest", None)
+        self.assertIsNone(find.call_args.args[0])
+        self.assertEqual((rv.version, rv.package), ("2.1.327", "claude-agent-sdk==0.2.184"))
 
     def test_resolve_codex_pinned(self):
         from harness_image.sources import resolve
         mock_resp = self._mock_npm_response("0.154.0")
         with patch("harness_image.sources._fetch_json", return_value=mock_resp):
-            rv = resolve("codex", "pinned", None)
+            rv = resolve("codex", "pinned", "0.154.0")
         self.assertEqual(rv.version, "0.154.0")
         self.assertIn("registry.npmjs.org", rv.uri)
+        self.assertEqual(rv.package, "@openai/codex@0.154.0-linux-arm64")
 
     def test_resolve_kiro_pinned_no_network(self):
         from harness_image.sources import resolve
         # Kiro pinned uses the CDN URL directly — no _fetch_json needed
-        # but we must assert the trusted host
-        from harness_image.sources import _DEFAULT_TRUSTED_HOSTS
-        rv = resolve("kiro", "pinned", None)
+        rv = resolve("kiro", "pinned", "2.21.3")
         self.assertEqual(rv.source, "pinned")
-        self.assertTrue(rv.uri.startswith("https://"))
+        self.assertEqual(rv.uri, "https://desktop-release.q.us-east-1.amazonaws.com/2.21.3/kirocli-aarch64-linux.zip")
 
-    def test_resolve_installed_falls_back_to_pinned(self):
+    def test_pinned_without_a_version_names_the_key(self):
         from harness_image.sources import resolve
-        mock_resp = self._mock_pypi_response("0.2.152")
+        for harness in ("claude", "codex", "kiro"):
+            with self.subTest(harness=harness), \
+                 self.assertRaisesRegex(ValueError, f"{harness.upper()}_HARNESS_VERSION"):
+                resolve(harness, "pinned", None)
+
+    def test_installed_uses_the_workstation_cli(self):
+        from harness_image.sources import resolve
+        with patch("harness_image.sources._detect_installed", return_value="0.169.0"), \
+             patch("harness_image.sources._fetch_json", return_value=self._mock_npm_response("0.169.0")):
+            self.assertEqual(resolve("codex", "installed", None).version, "0.169.0")
         with patch("harness_image.sources._detect_installed", return_value=None), \
-             patch("harness_image.sources._fetch_json", return_value=mock_resp):
-            rv = resolve("claude", "installed", None)
-        from harness_image.versions import CLAUDE_SDK_VERSION
-        self.assertEqual(rv.version, CLAUDE_SDK_VERSION)
+             self.assertRaisesRegex(ValueError, "CODEX_HARNESS_VERSION"):
+            resolve("codex", "installed", None)
+
+    def test_explicit_version_wins_over_the_source(self):
+        from harness_image.sources import resolve
+        with patch("harness_image.sources._detect_installed", side_effect=AssertionError("not consulted")), \
+             patch("harness_image.sources._fetch_json", return_value=self._mock_npm_response("0.170.0")):
+            self.assertEqual(resolve("codex", "installed", "0.170.0").version, "0.170.0")
+            self.assertEqual(resolve("codex", "latest", "0.170.0").version, "0.170.0")
 
     def test_resolve_unknown_harness_raises(self):
         from harness_image.sources import resolve
@@ -548,11 +582,10 @@ class ShimCompatibilityTests(unittest.TestCase):
         self.assertTrue(callable(ensure_execution_role))
 
     def test_shim_exports_constants(self):
-        from arena.agentcore_provision import (
-            _HARNESSES, _CODEX_PACKAGE, _KIRO_VERSION, _CLAUDE_SDK_REQ,
-        )
+        from arena.agentcore_provision import _HARNESSES
         self.assertIn("claude", _HARNESSES)
-        self.assertIn("linux-arm64", _CODEX_PACKAGE)
+        self.assertIn("codex", _HARNESSES)
+        self.assertIn("kiro", _HARNESSES)
 
     def test_shim_ensure_execution_role_creates_role(self):
         """ensure_execution_role via shim accepts AgentCoreConfig."""
@@ -622,9 +655,10 @@ class PyprojectTests(unittest.TestCase):
 class HarnessVersionConfigTests(unittest.TestCase):
     def test_defaults_to_pinned(self):
         from harness_image.deploy import HarnessVersionConfig
+        from harness_image.versions import harness_version
         cfg = HarnessVersionConfig({}, "claude")
         self.assertEqual(cfg.source, "pinned")
-        self.assertIsNone(cfg.version)
+        self.assertEqual(cfg.version, harness_version({}, "claude"))  # deploy.properties.example
 
     def test_reads_source_from_props(self):
         from harness_image.deploy import HarnessVersionConfig
@@ -635,6 +669,92 @@ class HarnessVersionConfigTests(unittest.TestCase):
         from harness_image.deploy import HarnessVersionConfig
         cfg = HarnessVersionConfig({"CODEX_HARNESS_VERSION": "0.120.0"}, "codex")
         self.assertEqual(cfg.version, "0.120.0")
+
+
+def _sdist(sdk: str, cli: str | None) -> bytes:
+    """An in-memory claude-agent-sdk sdist whose _cli_version.py names *cli* (None: no file)."""
+    import io
+    import tarfile
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w:gz") as tar:
+        if cli is not None:
+            body = f'__cli_version__ = "{cli}"\n'.encode()
+            info = tarfile.TarInfo(f"claude_agent_sdk-{sdk}/src/claude_agent_sdk/_cli_version.py")
+            info.size = len(body)
+            tar.addfile(info, io.BytesIO(body))
+    return buffer.getvalue()
+
+
+class ClaudeSdkDiscoveryTests(unittest.TestCase):
+    """_find_sdk_for_cli() against a fake PyPI: which SDK release bundles a Claude Code version."""
+
+    def setUp(self):
+        import hashlib
+        # claude-agent-sdk release -> the Claude Code it bundles (None: none)
+        bundles = {"0.1.0": None, "0.2.150": "2.1.250", "0.2.152": "2.1.259", "0.2.153": "2.1.259",
+                   "0.2.184": "2.1.327", "0.2.185rc1": "2.1.330"}
+        self.sdists = {sdk: _sdist(sdk, cli) for sdk, cli in bundles.items()}
+        self.listing = {"releases": {sdk: [
+            {"packagetype": "sdist", "filename": f"claude_agent_sdk-{sdk}.tar.gz",
+             "url": f"https://files.pythonhosted.org/{sdk}.tar.gz",
+             "digests": {"sha256": hashlib.sha256(self.sdists[sdk]).hexdigest()}},
+            {"packagetype": "bdist_wheel",
+             "filename": f"claude_agent_sdk-{sdk}-py3-none-manylinux_2_17_aarch64.whl",
+             "url": f"https://files.pythonhosted.org/{sdk}-aarch64.whl", "digests": {"sha256": f"w{sdk}"}},
+        ] for sdk in bundles}}
+        self.downloads = []
+
+    def _open(self, request, timeout=None):
+        import io
+        sdk = request.full_url.rsplit("/", 1)[1].removesuffix(".tar.gz")
+        self.downloads.append(sdk)
+        return io.BytesIO(self.sdists[sdk])
+
+    def _find(self, cli, cache_dir=None):
+        from harness_image import sources
+        with patch.object(sources, "_fetch_json", return_value=self.listing), \
+             patch.object(sources, "_trusted_opener", return_value=Mock(open=self._open)):
+            return sources._find_sdk_for_cli(cli, sources._DEFAULT_TRUSTED_HOSTS, cache_dir)
+
+    def test_the_newest_release_bundling_the_version_wins(self):
+        self.assertEqual(self._find("2.1.259"), (
+            "2.1.259", "0.2.153", "https://files.pythonhosted.org/0.2.153-aarch64.whl", "sha256:w0.2.153"))
+
+    def test_latest_is_the_newest_final_release(self):
+        self.assertEqual(self._find(None)[:2], ("2.1.327", "0.2.184"))
+
+    def test_the_search_stops_at_the_first_older_claude_code(self):
+        with self.assertRaisesRegex(ValueError, r"bundles Claude Code 2\.1\.300 \(nearest bundled: "
+                                                r"2\.1\.327 and 2\.1\.259\)"):
+            self._find("2.1.300")
+        self.assertEqual(self.downloads, ["0.2.184", "0.2.153"])
+
+    def test_answers_are_cached_in_the_data_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            self._find("2.1.259", Path(d))
+            self.assertEqual(self.downloads, ["0.2.184", "0.2.153"])
+            self.downloads.clear()
+            self.assertEqual(self._find("2.1.259", Path(d))[1], "0.2.153")
+            cached = json.loads((Path(d) / "claude-sdk-cli-versions.json").read_text())
+        self.assertEqual(self.downloads, [])
+        self.assertEqual(cached, {"0.2.153": "2.1.259", "0.2.184": "2.1.327"})
+
+    def test_a_tampered_sdist_is_refused(self):
+        self.sdists["0.2.184"] = b"tampered"
+        with self.assertRaisesRegex(RuntimeError, "integrity check failed"):
+            self._find("2.1.327")
+
+    def test_an_sdk_version_in_the_key_gets_a_hint(self):
+        with self.assertRaisesRegex(ValueError, r"is the Claude Code version .*0\.2\.152 is a claude-agent-sdk version"):
+            self._find("0.2.152")
+        self.assertEqual(self.downloads, [])
+
+    def test_releases_without_an_sdist_or_wheel_are_skipped(self):
+        listing = self.listing["releases"]
+        listing["0.2.184"] = [f for f in listing["0.2.184"] if f["packagetype"] != "sdist"]
+        listing["0.2.153"][1]["yanked"] = True  # its wheel
+        self.assertEqual(self._find(None)[:2], ("2.1.259", "0.2.152"))   # the newest installable one
+        self.assertEqual(self._find("2.1.259")[:2], ("2.1.259", "0.2.152"))
 
 
 # ── plan / deploy dry-run ─────────────────────────────────────────────────────
@@ -685,6 +805,97 @@ class PlanTests(unittest.TestCase):
         with patch("harness_image.deploy.resolve", side_effect=self._mock_resolve), \
              self.assertRaises(RuntimeError):
             asyncio.run(deploy(cfg, harnesses=["claude"], props=props))
+
+
+# ── Version drift detection ───────────────────────────────────────────────────
+
+class VersionDriftDetectionTests(unittest.TestCase):
+    """configuration_drift() flags when deployed harness_version != configured version."""
+
+    def _make_config(self):
+        from arena.config import AgentCoreConfig, Config
+        ac = AgentCoreConfig(
+            transfer_s3_uri="s3://test-bucket/test-prefix/",
+            region="us-east-1",
+        )
+        return Config(runtime="agentcore", agentcore=ac)
+
+    def _run_drift(self, records, properties, root):
+        from arena.cli import configuration_drift
+        import json
+        (root / "agentcore-runtimes.json").write_text(json.dumps(records))
+        config = self._make_config()
+        config = type("_C", (), {
+            "runtime": config.runtime,
+            "agentcore": config.agentcore,
+            "user_namespace": config.user_namespace,
+            "root": root,
+        })()
+        return configuration_drift(config, properties)
+
+    def test_no_drift_when_versions_match(self):
+        """No issue when deployed harness_version matches configured version."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            records = {"claude": {
+                "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/mchc_claude-x",
+                "id": "mchc_claude-x",
+                "bundle": "s3://test-bucket/test-prefix/bundle.zip",
+                "harness_version": "2.1.259",
+            }}
+            issues = self._run_drift(records,
+                                     {"AWS_ACCOUNT_ID": "123456789012",
+                                      "CLAUDE_HARNESS_VERSION": "2.1.259"},
+                                     root)
+        self.assertEqual(issues, [])
+
+    def test_drift_when_configured_version_bumped(self):
+        """Flag when CLAUDE_HARNESS_VERSION changed but agentcore-deploy not re-run."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            records = {"claude": {
+                "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/mchc_claude-x",
+                "id": "mchc_claude-x",
+                "bundle": "s3://test-bucket/test-prefix/bundle.zip",
+                "harness_version": "2.1.259",
+            }}
+            issues = self._run_drift(records,
+                                     {"AWS_ACCOUNT_ID": "123456789012",
+                                      "CLAUDE_HARNESS_VERSION": "2.2.0"},
+                                     root)
+        self.assertTrue(any("2.1.259" in i and "2.2.0" in i for i in issues),
+                        f"Expected version drift issue, got: {issues}")
+
+    def test_no_drift_for_a_latest_source_without_a_version(self):
+        """latest resolves at deploy time; there is no configured version to compare."""
+        with tempfile.TemporaryDirectory() as d:
+            records = {"claude": {
+                "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/mchc_claude-x",
+                "id": "mchc_claude-x",
+                "bundle": "s3://test-bucket/test-prefix/bundle.zip",
+                "harness_version": "2.1.327",
+            }}
+            issues = self._run_drift(records, {"AWS_ACCOUNT_ID": "123456789012",
+                                               "CLAUDE_HARNESS_SOURCE": "latest"}, Path(d))
+        self.assertEqual(issues, [])
+
+    def test_no_drift_when_no_harness_version_recorded(self):
+        """Old records without harness_version must not raise false positives."""
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            records = {"claude": {
+                "arn": "arn:aws:bedrock-agentcore:us-east-1:123456789012:runtime/mchc_claude-x",
+                "id": "mchc_claude-x",
+                "bundle": "s3://test-bucket/test-prefix/bundle.zip",
+                # no harness_version key
+            }}
+            issues = self._run_drift(records,
+                                     {"AWS_ACCOUNT_ID": "123456789012",
+                                      "CLAUDE_HARNESS_VERSION": "2.2.0"},
+                                     root)
+        # No harness_version in record → no version-drift issue
+        version_issues = [i for i in issues if "harness version" in i]
+        self.assertEqual(version_issues, [])
 
 
 # ── CLI agentcore-deploy has --approve and --dry-run flags ───────────────────
@@ -977,6 +1188,28 @@ class PropsForwardingTests(unittest.TestCase):
                                msg="deploy() must raise when CLAUDE_HARNESS_SOURCE=latest "
                                "and no approve_token — props not forwarded if it does not"):
             asyncio.run(deploy(cfg, harnesses=["claude"], props=props))
+
+    def test_deploy_builds_the_configured_versions_without_a_token(self):
+        """Pinned versions from deploy.properties need no approval, and the deploy uses them."""
+        import asyncio
+        from harness_image.deploy import DeployConfig, deploy
+        from harness_image.sources import ResolvedVersion
+
+        cfg = DeployConfig(transfer_s3_uri="s3://b/p/", region="us-east-1")
+        props = {"CLAUDE_HARNESS_VERSION": "2.1.327", "CODEX_HARNESS_VERSION": "0.170.0",
+                 "KIRO_HARNESS_VERSION": "3.5.0"}
+        asked = {}
+
+        def _mock_resolve(harness, source, version, *_, **__):
+            asked[harness] = (source, version)
+            return ResolvedVersion(harness, version, f"https://example.com/{harness}", "", source)
+
+        with patch("harness_image.deploy.resolve", side_effect=_mock_resolve):
+            result = asyncio.run(deploy(cfg, props=props, dry_run=True))
+        self.assertEqual(asked, {"claude": ("pinned", "2.1.327"), "codex": ("pinned", "0.170.0"),
+                                 "kiro": ("pinned", "3.5.0")})
+        self.assertEqual({h: v["version"] for h, v in result["harnesses"].items()},
+                         {"claude": "2.1.327", "codex": "0.170.0", "kiro": "3.5.0"})
 
     def test_shim_deploy_forwards_props_to_hi_deploy(self):
         """arena.agentcore_provision.deploy() must forward props to harness_image.deploy()."""

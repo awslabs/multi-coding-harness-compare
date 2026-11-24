@@ -241,6 +241,13 @@ class AgentcoreSandboxDiscoveryTests(unittest.TestCase):
 # ── preflight: agentcore check uses namespaced names and fails without namespace
 
 class PreflightAgentcoreNamingTests(unittest.TestCase):
+    def setUp(self):
+        # list_leftover_secrets makes a real S3 call; mock it so tests run offline.
+        from arena.agentcore_sandbox import AgentCore
+        patcher = patch.object(AgentCore, "list_leftover_secrets", new=AsyncMock(return_value=[]))
+        self.mock_leftovers = patcher.start()
+        self.addCleanup(patcher.stop)
+
     def _make_config(self, isolation="shared", namespace=None):
         from arena.config import AgentCoreConfig, Config
         ac = AgentCoreConfig(

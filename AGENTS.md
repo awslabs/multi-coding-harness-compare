@@ -29,7 +29,7 @@ literally. Every stage prints one JSON line, and the exit code says what to do n
 | 21 | preflight: assistant-fixable | apply each `fix` in `failed_checks`, re-run |
 | 22 / 30 / 31 / 32 / 33 | inputs (no report) or setup / deploy / probe / doctor / start failed | read `detail`, the named report under `.bootstrap/` and the log; fix, re-run |
 | 40 | human action needed — includes a `configuration-loads` failure when a typed key (e.g., `AGENTCORE_RUNTIME_NAME_PREFIX`) already in `deploy.properties` has an invalid value | relay the `fix` of each `failed_checks` entry whose `gate` is `human` verbatim, including the suggested corrected value; apply those whose `gate` is `assistant`; wait for the human; re-run |
-| 41 | AgentCore runtimes not deployed, or the cached ones no longer match the configuration (`agentcore-drift`) | ask the human to authorize creating or refreshing an IAM role, S3 objects and three runtimes; only then re-run with `--deploy` |
+| 41 | AgentCore runtimes not deployed, or the cached ones no longer match the configuration (`agentcore-drift`, including a changed `*_HARNESS_VERSION`) | have the human confirm `deploy.properties` (runbook Step 3), then ask them to authorize creating or refreshing an IAM role, S3 objects and three runtimes; preferred: the human runs `! ./bootstrap.sh --deploy --start` in your prompt, or `./bootstrap.sh --deploy --start` in Terminal.app; only otherwise re-run with `--deploy` yourself |
 | 42 | this shell is sandboxed | give the human the printed `start` command to run in Terminal.app |
 
 Rules:
@@ -47,8 +47,14 @@ Rules:
   Both ways are identical after the fact; the file line and `--set` produce the same result. Do not write environment values into `config.toml`. Never put credentials in either file.
 - **Invalid value with `--set` (exit 2)**: the `error` field in the JSON line contains the validation message and a suggested corrected value. Because naming choices belong to the human, relay the error and the suggestion, wait for the human to confirm a value, then record it with `--set` and re-run.
 - **Invalid value already in `deploy.properties` (exit 40)**: preflight's `configuration-loads` check catches it with `gate: human`. The `fix` in `failed_checks` has the error message and a suggested corrected value. Relay it to the human exactly, wait for confirmation, then record the value with `./bootstrap.sh --set KEY=VALUE` and re-run.
+- **Have the human review `deploy.properties`** before acting on preflight's result and before any
+  deploy: show its path and values, and wait for explicit confirmation that it is in place, reviewed
+  and accurate (`docs/launch-runbook.md`, Step 3).
 - Never pass `--deploy` without the human's explicit authorization in this conversation. It creates
-  AWS resources.
+  AWS resources. Preferred: the human runs the deploy themselves — `! ./bootstrap.sh --deploy --start`
+  typed into your prompt in an assistant that runs `!`-prefixed input as a shell command, or
+  `./bootstrap.sh --deploy --start` in Terminal.app — so it runs under their own authority, not your
+  tool permissions; then continue from the lines it prints.
 - Never pass `cleanup --approve` (to `deploy/agentcore-cleanup.sh` or `python -m harness_image cleanup`) without the human's explicit authorization in this conversation. It permanently deletes AWS resources. Relay the cleanup plan to the human and wait for consent before supplying the token.
 - Re-run with the same options each time; `--set` answers persist and need not be repeated.
 - Only `fail` checks need action. A preflight `warn` (under `warnings`) never blocks: report it to

@@ -54,6 +54,7 @@ vm.runInContext(`
     harnesses: {claude:{model:"sonnet"}, codex:{model:"sol"}, kiro:{model:"kiro"}},
     test_coverage: {supported: true, worker_ready: true},
     harness_selection: {supported: true, worker_ready: true},
+    participant_selection: {supported: true, worker_ready: true, max_slots: 3},
     artifact_readiness: {enabled: false}
   };
   modelCatalogue = {harnesses: {
@@ -62,7 +63,8 @@ vm.runInContext(`
     kiro:   {configured_default:"kiro",   models:[], source:""}
   }};
   judgeCatalogue = {checked_at: 100, models: [], warnings: [], profile:"default", region:"us-east-1"};
-  const allRuns = ["claude", "codex", "kiro"].map(harness => ({harness}));
+  const allRuns = [["claude","sonnet"], ["codex","sol"], ["kiro","kiro"]].map(([harness, requested_model], index) =>
+    ({id: "run-" + (index + 1), harness, requested_model}));
   // Mock sub-renders that are not under test here.
   renderQuestions=()=>{}; renderPanels=()=>{}; renderTable=()=>{}; renderJudge=()=>{};
   renderTestReview=()=>{}; renderArtifactReadiness=()=>{}; updateProjectControls=()=>{};
@@ -88,7 +90,8 @@ vm.runInContext(`
   render();
 `, context);
 assert(!nodes.get("follow-up-banner").classList.has("hidden"), "banner should be visible with comparison");
-assert.equal(nodes.get("follow-up-banner").textContent, "Follow-up to: Claude Code, Codex, Kiro");
+assert.equal(nodes.get("follow-up-banner").textContent,
+  "Follow-up to: Slot 1 · Claude Code · sonnet, Slot 2 · Codex · sol, Slot 3 · Kiro · kiro");
 assert.match(nodes.get("prompt").placeholder, /Send a follow-up instruction/);
 assert.match(nodes.get("submit-task").innerHTML, /Send follow-up/);
 console.log("3. Comparison selected: banner visible, follow-up placeholder and button text — passed");
@@ -141,7 +144,7 @@ assert.equal(nodes.get("submit-task").disabled, false, "button must be enabled f
 assert(nodes.get("follow-up-block-reason").classList.has("hidden"), "reason must be hidden for normal status");
 console.log("7. Button enabled and reason hidden for normal comparison status — passed");
 
-// ── 8. Conversation: follow-up answer labeled "Follow-up to Claude Code, Codex, Kiro" ──
+// ── 8. Conversation: follow-up answer labeled with every slot it reached ──
 vm.runInContext(`
   current = {id:"cmp-6", status:"complete", spec_version:1, frozen:true, cancel_requested:false,
     prompt:"Build a CLI tool",
@@ -155,13 +158,13 @@ vm.runInContext(`
 `, context);
 {
   const html = nodes.get("conversation").innerHTML;
-  assert.match(html, /Follow-up to Claude Code, Codex, Kiro/);
+  assert.match(html, /Follow-up to Slot 1 · Claude Code · sonnet, Slot 2 · Codex · sol, Slot 3 · Kiro · kiro</);
   assert.match(html, /Shared requirement · Clarify scope/);
   assert.doesNotMatch(html, /Shared requirement · User specification revision/);
   assert.match(html, /class="conversation-answer follow-up"/);
   assert.match(html, /class="conversation-answer"/);
 }
-console.log("8. Conversation: follow-up labeled 'Follow-up to Claude Code, Codex, Kiro', regular labeled 'Shared requirement' — passed");
+console.log("8. Conversation: follow-up labeled with its slots, regular labeled 'Shared requirement' — passed");
 
 // ── 9. Conversation: old-style follow-up (no kind, question="User specification revision") ──
 vm.runInContext(`
@@ -170,7 +173,7 @@ vm.runInContext(`
 `, context);
 {
   const html = nodes.get("conversation").innerHTML;
-  assert.match(html, /Follow-up to Claude Code, Codex, Kiro/);
+  assert.match(html, /Follow-up to Slot 1 · Claude Code · sonnet, Slot 2 · Codex · sol, Slot 3 · Kiro · kiro</);
   assert.doesNotMatch(html, /Shared requirement · User specification revision/);
 }
 console.log("9. Old-style follow-up (no kind) labeled correctly — passed");

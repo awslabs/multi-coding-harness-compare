@@ -43,6 +43,21 @@ def safe_name(value):
     return path
 
 
+def rebuilt_by_checks(directory, name):
+    """Is directory/name a check folder's Python environment, wheel downloads or pip cache?
+
+    Every check builds these afresh in a new folder (arena/check_python.py), so no
+    operation reads them again. Archiving them made archives gigabytes larger than
+    the code and results they hold, and every follow-up restores the whole archive.
+    """
+    if name == ".verification-python":
+        return True
+    if name == "wheels":
+        return (directory / "home" / ".verification-python").is_dir()
+    return (name == "pip" and directory.name == "Caches" and directory.parent.name == "Library"
+            and (directory.parent.parent / ".verification-python").is_dir())
+
+
 def identity(path):
     s = path.lstat()
     return [s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_mode]
@@ -196,6 +211,7 @@ class ArtifactStorage:
             yield root, root.name
             return
         for directory, dirs, files in os.walk(root, followlinks=False):
+            dirs[:] = [name for name in dirs if not rebuilt_by_checks(Path(directory), name)]
             for name in sorted(dirs + files):
                 path = Path(directory) / name
                 yield path, path.relative_to(root).as_posix()

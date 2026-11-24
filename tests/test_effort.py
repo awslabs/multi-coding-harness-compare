@@ -177,6 +177,21 @@ class AdapterEffortTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(constructor.call_args.args[0],
                          ["kiro-cli", "acp", "--model", "kimi-k3", "--effort", "high"])
 
+    async def test_kiro_keeps_the_v2_acp_engine_where_it_can_choose(self):
+        from arena.adapters.kiro import KiroAdapter
+        for reported, engine in (("kiro-cli 2.21.3", []), ("kiro-cli 2.36.0", ["--agent-engine", "v2"]),
+                                 ("kiro-cli 3.5.0", ["--agent-engine", "v2"]), ("unknown", [])):
+            with self.subTest(reported=reported):
+                adapter = KiroAdapter({"setup_seconds": 5, "config": {}, "prompt": "p"})
+                rpc = Mock(call=AsyncMock(side_effect=RuntimeError("stop after launch")), close=AsyncMock())
+                with patch("arena.adapters.kiro.emit"), \
+                     patch("arena.adapters.kiro.version", AsyncMock(return_value=reported)), \
+                     patch("arena.adapters.kiro.RPC") as constructor:
+                    constructor.return_value.start = AsyncMock(return_value=rpc)
+                    with self.assertRaises(RuntimeError):
+                        await adapter.run()
+                self.assertEqual(constructor.call_args.args[0], ["kiro-cli", "acp", *engine])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -220,6 +220,25 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(StorageError):
             self.storage.read_file("comparison", link)
 
+    def test_check_environments_are_rebuilt_not_archived(self):
+        check = "specifications/1/test-evidence/r/0-abc123/evidence/"
+        rebuilt = [self.write(check + "home/.verification-python/lib/site-packages/pkg/__init__.py", "VENV-BYTES"),
+                   self.write(check + "home/Library/Caches/pip/http-v2/entry", "PIP-CACHE-BYTES"),
+                   self.write(check + "wheels/pkg-1.0-py3-none-any.whl", "CHECK-WHEEL-BYTES")]
+        kept = [self.write(check + "results.json", '{"passed": 8}'),
+                self.write(check + "home/Library/Preferences/settings.plist", "kept"),
+                # A project's own wheels folder is not a check folder's download cache.
+                self.write("runs/r/workspace/wheels/mine-1.0-py3-none-any.whl", "project-wheel")]
+        self.archive()
+        names = {e["name"] for e in self.storage.manifest("comparison")["entries"]}
+        self.assertFalse({n for n in names if "/.verification-python" in n or n.startswith(check + "wheels")
+                          or "/Library/Caches/pip" in n})
+        self.assertFalse(any(marker in v for v in self.s3.objects.values()
+                             for marker in (b"VENV-BYTES", b"PIP-CACHE-BYTES", b"CHECK-WHEEL-BYTES")))
+        self.storage.restore("comparison")
+        self.assertEqual([p.exists() for p in rebuilt], [False, False, False])
+        self.assertEqual([p.read_text() for p in kept], ['{"passed": 8}', "kept", "project-wheel"])
+
     def test_internal_symlink_round_trip_and_traversal_refused(self):
         (self.root / "linked.py").symlink_to("baseline/main.py")
         self.archive()

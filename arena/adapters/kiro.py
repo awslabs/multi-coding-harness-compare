@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 
 from arena.bridge import ROOT, ask, atomic_json
 from .common import BRIDGE_SERVER, RPC, HarnessTurnError, emit, session_missing, version
@@ -134,6 +135,12 @@ class KiroAdapter:
         emit("capabilities", {"version": ver, "authenticated": True, "interface": "ACP",
                               "model_requested": config.get("model"), "effort_requested": config.get("effort")})
         cmd = [executable, "acp"]
+        # Kiro 3.x starts new ACP clients on its V3 engine, which does not send the
+        # _kiro.dev/* notifications this adapter waits for. Kiro 2.36 and later accept
+        # --agent-engine, so keep those on the V2 ACP server; older Kiro has only V2.
+        found = re.search(r"(\d+)\.(\d+)\.\d+", ver or "")
+        if found and (int(found[1]), int(found[2])) >= (2, 36):
+            cmd.extend(["--agent-engine", "v2"])
         for flag in ("model", "agent", "effort"):
             if config.get(flag):
                 cmd.extend(["--" + flag, config[flag]])
@@ -141,7 +148,7 @@ class KiroAdapter:
         try:
             result = await self.rpc.call("initialize", {"protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": {"name": "mchc", "version": "1.2.1"}}, setup_seconds)
+                "clientInfo": {"name": "mchc", "version": "1.3.0"}}, setup_seconds)
             emit("capabilities", result)
             servers = [{"name": "arena", **BRIDGE_SERVER,
                         "env": [{"name": key, "value": value} for key, value in BRIDGE_SERVER["env"].items()]}]

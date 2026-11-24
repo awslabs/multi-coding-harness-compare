@@ -153,13 +153,27 @@ fi
 stage install ok 0 "$("$PY" --version 2>&1) in .venv; requirements.lock and requirements-dev.lock installed"
 
 # ── tests ───────────────────────────────────────────────────────────────────
+# Returns a sha256 key over everything the test suite cares about.
+# Empty string when git is unavailable (no repo) so the stamp is never used.
+_tests_key() {
+  git rev-parse --git-dir >/dev/null 2>&1 || { echo ""; return; }
+  { git rev-parse HEAD; git diff HEAD --binary
+    git ls-files -z --others --exclude-standard | while IFS= read -r -d '' f; do
+      printf '%s\n' "$f"; shasum -a 256 -- "$f" 2>/dev/null; done
+    shasum -a 256 requirements.lock requirements-dev.lock pyproject.toml 2>/dev/null
+    "$PY" --version 2>&1; } 2>/dev/null | shasum -a 256 | awk '{print $1}'
+}
 if [ "$SKIP_TESTS" -eq 1 ]; then
   stage tests skipped 0 "--skip-tests"
 elif ! "$PY" -c 'import pytest' 2>/dev/null; then
   stage tests failed 12 "pytest is not installed in .venv" "re-run ./bootstrap.sh: the install stage installs requirements-dev.lock" assistant
   finish 12 "assistant: re-run to install the test dependencies"
 else
-  if run "$PY" -m pytest tests -q -p no:cacheprovider; then
+  STAMP="$LOGDIR/tests.stamp"
+  KEY=$(_tests_key)
+  if [ -n "$KEY" ] && [ -f "$STAMP" ] && [ "$(cat "$STAMP" 2>/dev/null)" = "$KEY" ]; then
+    stage tests skipped 0 "unchanged since the last passing run; delete $STAMP to force a run"
+  elif run "$PY" -m pytest tests -q -p no:cacheprovider; then
     summary=$(grep -E '^[0-9]+ (passed|skipped)' "$LOG" | tail -1)
     case "$summary" in
       *skipped*) summary="$summary (skipped tests need an unsandboxed shell; their reasons are in the log)" ;;
@@ -175,6 +189,7 @@ else
     else
       ui="; UI tests skipped (Node.js not installed; not needed to run the application)"
     fi
+    [ -n "$KEY" ] && printf '%s' "$KEY" > "$STAMP"
     stage tests ok 0 "${summary:-tests passed}$ui"
   else
     failing=$(grep -E '^(FAILED|ERROR) ' "$LOG" | head -20 | tr '\n' ';')
@@ -283,8 +298,15 @@ if [ "$RUNTIME" = "agentcore" ]; then
     stage deploy skipped 0 "runtimes already deployed and matching; --deploy is needed only after preflight exit 41"
   fi
   PROBE="$LOGDIR/probe.json"
-  if "$CLI" agentcore-probe > "$PROBE" 2>> "$LOG"; then
-    stage probe ok 0 "runtimes reachable and their configured paths writable" "" none "\"report\":$(json "$PROBE")"
+  if "$CLI" agentcore-probe --reuse-seconds 14400 > "$PROBE" 2>> "$LOG"; then
+    if [ "$(jfield "$PROBE" reused 2>/dev/null)" = "true" ]; then
+      _checked=$(jfield "$PROBE" checked_at 2>/dev/null)
+      _htime=$(date -r "${_checked%.*}" '+%Y-%m-%d %H:%M' 2>/dev/null || echo "$_checked")
+      probe_detail="passing probe from ${_htime:-earlier} was reused (agentcore-runtimes.json unchanged)"
+    else
+      probe_detail="runtimes reachable and their configured paths writable"
+    fi
+    stage probe ok 0 "$probe_detail" "" none "\"report\":$(json "$PROBE")"
   else
     stage probe failed 31 "$(head -c 1500 "$PROBE")" "see each runtime's error in $PROBE" assistant "\"report\":$(json "$PROBE")"
     finish 31 "assistant: diagnose agentcore-probe"

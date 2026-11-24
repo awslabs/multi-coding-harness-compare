@@ -20,33 +20,35 @@ vm.runInContext(`
     codex: {configured_default: "sol", models: [{id: "sol", efforts: ["low", "xhigh"], default_effort: "low"}]}}};
 `, context);
 const options = id => [...nodes.get(id).innerHTML.matchAll(/value="([^"]*)"/g)].map(m => m[1]);
+// The default draft's slots: s1 is Claude Code and s2 is Codex.
+const pick = (key, model) => vm.runInContext(`draftSlot(${JSON.stringify(key)}).model = ${JSON.stringify(model)}`, context);
 
 // A picked model offers exactly its advertised levels; an unsupported level is cleared.
-document.getElementById("model-claude");
-nodes.get("model-claude").value = "opus-4-6";
-context.renderEffort("claude", "xhigh");
-assert.deepEqual(options("effort-claude"), ["", "low", "medium", "high", "max"]);
-assert.equal(nodes.get("effort-claude").value, "");
-context.renderEffort("claude", "max");
-assert.equal(nodes.get("effort-claude").value, "max");
+pick("s1", "opus-4-6");
+context.renderEffort("s1", "xhigh");
+assert.deepEqual(options("slot-effort-s1"), ["", "low", "medium", "high", "max"]);
+assert.equal(nodes.get("slot-effort-s1").value, "");
+context.renderEffort("s1", "max");
+assert.equal(nodes.get("slot-effort-s1").value, "max");
+assert.equal(vm.runInContext('draftSlot("s1").effort', context), "max", "The slot keeps the chosen effort");
 
 // A model without effort support disables the selector.
-nodes.get("model-claude").value = "haiku";
-context.renderEffort("claude", "max");
-assert.equal(nodes.get("effort-claude").disabled, true);
-assert.match(nodes.get("effort-claude").innerHTML, /not supported/);
+pick("s1", "haiku");
+context.renderEffort("s1", "max");
+assert.equal(nodes.get("slot-effort-s1").disabled, true);
+assert.match(nodes.get("slot-effort-s1").innerHTML, /not supported/);
 
 // Unknown support (no catalogue metadata) offers every level.
-nodes.get("model-claude").value = "bedrock-only";
-context.renderEffort("claude", "");
-assert.deepEqual(options("effort-claude"), ["", "low", "medium", "high", "xhigh", "max"]);
-assert.equal(nodes.get("effort-claude").disabled, false);
+pick("s1", "bedrock-only");
+context.renderEffort("s1", "");
+assert.deepEqual(options("slot-effort-s1"), ["", "low", "medium", "high", "xhigh", "max"]);
+assert.equal(nodes.get("slot-effort-s1").disabled, false);
 
 // No model picked: the configured default model decides, and its default effort is shown.
-document.getElementById("model-codex").value = "";
-context.renderEffort("codex", "");
-assert.deepEqual(options("effort-codex"), ["", "low", "xhigh"]);
-assert.match(nodes.get("effort-codex").innerHTML, /Model&#39;s default effort · low/);
+pick("s2", "");
+context.renderEffort("s2", "");
+assert.deepEqual(options("slot-effort-s2"), ["", "low", "xhigh"]);
+assert.match(nodes.get("slot-effort-s2").innerHTML, /Model&#39;s default effort · low/);
 console.log("effort UI tests passed");
 
 // Startup probes once: a cold cache already ran discovery on the first read, so no refresh follows.
@@ -54,7 +56,7 @@ console.log("effort UI tests passed");
   const calls = [];
   context.calls = calls;
   vm.runInContext(`
-    document.getElementById("refresh-models"); document.getElementById("model-status"); document.getElementById("model-selectors");
+    document.getElementById("refresh-models"); document.getElementById("model-status");
     renderModels = () => {}; toast = () => {};
     api = async (path) => { calls.push(path); return {checked_at: path.endsWith("refresh") ? 300 : catalogueAge, harnesses: {}}; };
   `, context);

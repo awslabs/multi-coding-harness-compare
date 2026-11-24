@@ -13,10 +13,11 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Res
 from .artifact_storage import StorageError
 from .artifact_readiness import ArtifactsNotReady, readiness
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import EFFORTS, load_config
+from .participants import MAX_SLOTS, TOO_MANY
 from .service import Service
 from .auth import access_token
 from .models import ModelCatalogue
@@ -25,6 +26,23 @@ from .test_review import DEFAULT_TEST_COVERAGE, TestCoverage
 
 
 _CONFIG_CHOICES = Literal["default", "overrides", "none"]
+
+
+class ParticipantIn(BaseModel):
+    """One comparison slot; OFF slots are simply not sent."""
+    model_config = ConfigDict(extra="forbid")
+
+    harness: Literal["claude", "codex", "kiro"]
+    model_id: str | None = None
+    effort: Literal[EFFORTS] | None = None
+    configuration_choice: _CONFIG_CHOICES | None = None
+
+    @field_validator("model_id")
+    @classmethod
+    def named_model(cls, value):
+        if value is not None and not value.strip():
+            raise ValueError("Enter a model ID, or omit model_id for the default model.")
+        return value
 
 
 class Submission(BaseModel):
@@ -41,6 +59,23 @@ class Submission(BaseModel):
     # Per-harness configuration choice: "default" | "overrides" | "none"
     configuration_choices: dict[Literal["claude", "codex", "kiro"], _CONFIG_CHOICES] = Field(
         default_factory=dict)
+    # Comparison slots in order; replaces the four harness-keyed fields above.
+    participants: list[ParticipantIn] | None = Field(default=None, min_length=1)
+
+    @field_validator("participants", mode="before")
+    @classmethod
+    def at_most_three_slots(cls, value):
+        if isinstance(value, list) and len(value) > MAX_SLOTS:
+            raise ValueError(TOO_MANY)
+        return value
+
+    @model_validator(mode="after")
+    def one_selection_format(self):
+        if self.participants is not None and self.model_fields_set & {
+                "harnesses", "models", "efforts", "configuration_choices"}:
+            raise ValueError("Send either participants or the harnesses, models, efforts and "
+                             "configuration_choices selections, not both.")
+        return self
 
 
 class JudgeSelection(BaseModel):
@@ -56,6 +91,8 @@ class Revision(BaseModel):
     validation_plan: dict | None = None
     harnesses: list[Literal["claude", "codex", "kiro"]] | None = Field(
         default=None, min_length=1, max_length=3)
+    # Run IDs of the comparison's slots that receive this follow-up.
+    participant_ids: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SLOTS)
 
     @field_validator("harnesses", mode="before")
     @classmethod
@@ -63,6 +100,19 @@ class Revision(BaseModel):
         if value is None:
             raise ValueError("Select at least one coding harness.")
         return value
+
+    @field_validator("participant_ids", mode="before")
+    @classmethod
+    def explicit_participants(cls, value):
+        if value is None:
+            raise ValueError("Select at least one comparison slot.")
+        return value
+
+    @model_validator(mode="after")
+    def one_recipient_format(self):
+        if self.harnesses is not None and self.participant_ids is not None:
+            raise ValueError("Choose follow-up recipients with participant_ids or harnesses, not both.")
+        return self
 
 
 class TestFeedback(BaseModel):
@@ -107,13 +157,25 @@ def create_app() -> FastAPI:
         if not selection_worker_ready(worker):
             raise HTTPException(409, "Restart the idle worker to load coding harness selection.")
 
+    def participant_worker_ready(worker):
+        # The same leniency as coding harness selection above.
+        return not worker or worker.get("participant_selection_version") == 1
+
+    def require_participant_worker():
+        try:
+            worker = service.store.get("system", "worker")
+        except KeyError:
+            worker = None
+        if not participant_worker_ready(worker):
+            raise HTTPException(409, "Restart the idle worker to load comparison slots.")
+
     @asynccontextmanager
     async def lifespan(app):
         yield
         await catalogue.close()
         await judge_catalogue.close()
 
-    app = FastAPI(title="multi-coding-harness-compare", version="1.2.1", lifespan=lifespan)
+    app = FastAPI(title="multi-coding-harness-compare", version="1.3.0", lifespan=lifespan)
     app.state.service = service
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
     static = Path(__file__).parent / "static"
@@ -186,6 +248,8 @@ def create_app() -> FastAPI:
                 "test_coverage": {"supported": True, "worker_ready": coverage_worker_ready(worker),
                                   "default": DEFAULT_TEST_COVERAGE},
                 "harness_selection": {"supported": True, "worker_ready": selection_worker_ready(worker)},
+                "participant_selection": {"supported": True, "worker_ready": participant_worker_ready(worker),
+                                          "max_slots": MAX_SLOTS},
                 "artifact_readiness": readiness(service.storage),
                 "repository_roots": config.repository_roots,
                 "limits": {**{k: getattr(config, k) for k in
@@ -251,17 +315,20 @@ def create_app() -> FastAPI:
     @app.post("/api/comparisons", status_code=201)
     async def submit(data: Submission):
         require_coverage_worker()
+        if data.participants is not None:
+            require_participant_worker()
         # All three in any order is the comparison every worker can run.
-        if set(data.harnesses) != {"claude", "codex", "kiro"}:
+        elif set(data.harnesses) != {"claude", "codex", "kiro"}:
             require_selection_worker()
         # The configured defaults are checked against the judge catalogue as well.
         if data.judge_model or data.planning_model or config.effective_planning_model:
             await judge_catalogue.get()
+        participants = None if data.participants is None else [p.model_dump() for p in data.participants]
         # Repository snapshots can be large; keep streaming/health endpoints responsive.
         return await asyncio.to_thread(service.create, data.prompt, data.repository,
                                        data.validation_plan, data.models, data.judge_model, data.test_coverage,
                                        data.efforts, data.planning_model,
-                                       data.configuration_choices or {}, data.harnesses)
+                                       data.configuration_choices or {}, data.harnesses, participants)
 
     @app.get("/api/comparisons/{id}")
     def detail(id: str):
@@ -275,7 +342,9 @@ def create_app() -> FastAPI:
     def revision(id: str, data: Revision):
         if data.harnesses is not None:
             require_selection_worker()
-        return service.revise(id, data.text, data.validation_plan, data.harnesses)
+        if data.participant_ids is not None:
+            require_participant_worker()
+        return service.revise(id, data.text, data.validation_plan, data.harnesses, data.participant_ids)
 
     @app.post("/api/questions/{id}/answer")
     def answer(id: str, data: Answer):

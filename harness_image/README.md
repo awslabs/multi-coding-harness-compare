@@ -6,8 +6,10 @@ multi-coding-harness-compare and runs without the UI application (`arena/`) inst
 
 ## What it does
 
-- Resolves harness versions from one of three sources: `pinned` (default), `installed`
-  (the CLI currently on PATH), or `latest` (fetches from npm / PyPI / CDN).
+- Takes each harness version from `deploy.properties` (`pinned`, the default), the CLI
+  currently on PATH (`installed`), or the newest release (`latest`), and derives what the
+  bundle installs from it: for Claude Code, the `claude-agent-sdk` release that bundles that
+  Claude Code; for Codex, its linux-arm64 npm package; for Kiro, its CDN zip.
 - Builds per-harness `deployment_package.zip` bundles containing the harness CLI,
   Python wheels, and the in-VM supervisor (`arena/agentcore_agent.py`).
 - Creates or refreshes the IAM execution role and its inline policy.
@@ -47,11 +49,11 @@ All inputs come from `deploy.properties` (same file as the UI app). Relevant key
 | `AGENTCORE_TRANSFER_KMS_KEY_ARN` | unset | KMS key ARN for SSE-KMS on the transfer bucket |
 | `USER_NAMESPACE` | unset | Suffix for per-user isolation (`AGENTCORE_ISOLATION=per-user`) |
 | `CLAUDE_HARNESS_SOURCE` | `pinned` | `pinned` / `installed` / `latest` |
-| `CLAUDE_HARNESS_VERSION` | — | Explicit version; overrides the source strategy |
+| `CLAUDE_HARNESS_VERSION` | `deploy.properties.example` | Claude Code version (not the SDK version); wins over the source |
 | `CODEX_HARNESS_SOURCE` | `pinned` | same |
-| `CODEX_HARNESS_VERSION` | — | |
+| `CODEX_HARNESS_VERSION` | `deploy.properties.example` | Codex CLI version |
 | `KIRO_HARNESS_SOURCE` | `pinned` | same |
-| `KIRO_HARNESS_VERSION` | — | |
+| `KIRO_HARNESS_VERSION` | `deploy.properties.example` | Kiro CLI version |
 | `HARNESS_TRUSTED_SOURCES` | registry.npmjs.org,pypi.org,files.pythonhosted.org,desktop-release.q.us-east-1.amazonaws.com | Comma-separated allowed download hostnames |
 | `KIRO_DOWNLOAD_URL` | CDN template | Override Kiro CDN URL |
 | `HARNESS_IMAGE_WORKSTATION_CONFIG` | `false` | Bake workstation config snapshot into bundle |
@@ -60,10 +62,21 @@ All inputs come from `deploy.properties` (same file as the UI app). Relevant key
 
 | Source | How version is resolved | Approval token required |
 |---|---|---|
-| `pinned` | Constants in `harness_image/versions.py` | No |
+| `pinned` | `<HARNESS>_HARNESS_VERSION` in `deploy.properties` (default: `deploy.properties.example`) | No |
 | `installed` | `claude --version` / `codex --version` / `kiro-cli --version` | Yes (plan first) |
 | `latest` | npm registry / PyPI / CDN | Yes (plan first) |
 
+No version is written in code. The bundles' shared Python packages (boto3, mcp) use the
+versions pinned in `requirements.lock`. To find the `claude-agent-sdk` release for a Claude
+Code version, the deploy reads `claude_agent_sdk/_cli_version.py` from the sdists on PyPI,
+newest first, and caches the answers in `DATA_DIR/claude-sdk-cli-versions.json`.
+
+**Upgrading a harness in place:** change its version in `deploy.properties` and redeploy
+(`./bootstrap.sh --deploy`). The runtimes keep their names and ARNs. Each runtime record in
+`agentcore-runtimes.json` keeps the version it runs, so preflight's `agentcore-drift` check
+(bootstrap exit 41) reports a version that was changed but not deployed yet.
+
+`installed` and `latest` apply only to a harness whose version key is not set.
 When the source is `installed` or `latest`, a lock file at
 `DATA_DIR/harness-versions.lock.json` must contain the approved version, URI, and digest
 for each harness. Run `plan` to see the token; pass `--approve TOKEN` to `deploy` once the

@@ -272,11 +272,14 @@ class ArchitectureSectionTests(unittest.TestCase):
 
 
 class VersionConsistencyTests(unittest.TestCase):
-    """README version mentions must match harness_image/versions.py."""
+    """README version mentions must match the defaults in deploy.properties.example."""
 
     def _versions(self):
-        from harness_image.versions import CODEX_VERSION, KIRO_VERSION, CLAUDE_SDK_VERSION
-        return CODEX_VERSION, KIRO_VERSION, CLAUDE_SDK_VERSION
+        from harness_image.versions import harness_version
+        codex_v = harness_version({}, "codex")
+        kiro_v = harness_version({}, "kiro")
+        claude_v = harness_version({}, "claude")
+        return codex_v, kiro_v, claude_v
 
     def test_readme_codex_version_matches_versions_py(self):
         codex_v, _, _ = self._versions()
@@ -289,7 +292,7 @@ class VersionConsistencyTests(unittest.TestCase):
         self.assertIn(
             f"Codex {codex_v}",
             section,
-            f"README must mention Codex {codex_v} (from versions.py); "
+            f"README must mention Codex {codex_v} (the default in deploy.properties.example); "
             f"an old version reference may still be present",
         )
 

@@ -34,6 +34,7 @@ function browser() {
     refresh=async()=>{};
     system={artifact_readiness:{enabled:true,ready:true},
       harness_selection:{supported:true,worker_ready:true},
+      participant_selection:{supported:true,worker_ready:true,max_slots:3},
       test_coverage:{supported:true,worker_ready:true}};
   `,context);
   return {context,nodes,requests,reviewRadios,selection,document};

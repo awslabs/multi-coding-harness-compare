@@ -30,12 +30,22 @@ runs locally in the macOS Seatbelt sandbox. `RUNTIME = native` runs everything l
    options each time; `--set` answers persist in `deploy.properties` and need not be repeated.
 6. **Only `fail` checks need action.** A `warn` (listed under `warnings` on the preflight line) never
    blocks: include it in your report to the human, and act on it only if the human asks.
-7. **Never pass `--deploy` without the human's explicit authorization** in this conversation. It
-   creates an IAM role, S3 objects and three AgentCore runtimes.
-8. **Never pass `--interactive`** to `setup`; flags and `deploy.properties` are the interface.
-9. **Relay a human action verbatim** — the `fix` of each entry in `failed_checks` whose `gate` is
-   `human` — and wait for confirmation before re-running.
-10. **Report, do not repair, a failed test suite** (exit 13): do not change the code or the machine to
+7. **Have the human review `deploy.properties` before you act on preflight, and before any deploy**
+   ([Step 3](#step-3--the-human-reviews-deployproperties)). Show its path and values, and wait for
+   the human's explicit confirmation that the file is in place, reviewed and accurate.
+8. **Never pass `--deploy` without the human's explicit authorization** in this conversation. It
+   creates an IAM role, S3 objects and three AgentCore runtimes. **Preferred:** the human runs the
+   deploy themselves, so it runs under their own authority rather than your tool permissions (an
+   assistant's permission guard may block a deploy even after the human authorizes it):
+   - in an assistant that runs `!`-prefixed input as a shell command (for example Claude Code), the
+     human types `! ./bootstrap.sh --deploy --start` into your prompt;
+   - otherwise the human runs `./bootstrap.sh --deploy --start` in Terminal.app, in the clone.
+
+   Then continue from the JSON lines it prints (the `start` line carries the URL to hand off).
+9. **Never pass `--interactive`** to `setup`; flags and `deploy.properties` are the interface.
+10. **Relay a human action verbatim** — the `fix` of each entry in `failed_checks` whose `gate` is
+    `human` — and wait for confirmation before re-running.
+11. **Report, do not repair, a failed test suite** (exit 13): do not change the code or the machine to
     make a test pass. Tests that cannot run in a sandboxed shell skip themselves.
 
 ## Inputs — capture these first
@@ -128,13 +138,19 @@ AGENTCORE_TRANSFER_S3_URI = s3://${S3_BUCKET}/code/testoct21-runtime/
 Everything else is unattended.
 
 1. **The inputs above.**
-2. **`kiro-cli login`** — a browser device flow. No flag, environment variable or file substitutes for
+2. **Reviewing `deploy.properties`** ([Step 3](#step-3--the-human-reviews-deployproperties)) — the
+   human confirms the file is in place, reviewed and accurate before preflight's result is acted on
+   and before any deploy.
+3. **`kiro-cli login`** — a browser device flow. No flag, environment variable or file substitutes for
    it; Kiro has no execution-role path on any runtime.
-3. **Authorizing `--deploy`** (exit 41) — only when the account has no AgentCore runtimes yet.
-4. **Running `start` from Terminal.app** (exit 42) — only when the assistant's own shell is sandboxed:
+4. **Authorizing and running the deploy** (exit 41) — only when the account has no AgentCore runtimes
+   yet, or the cached ones no longer match. Preferred: the human runs
+   `! ./bootstrap.sh --deploy --start` in the assistant's prompt, or `./bootstrap.sh --deploy --start`
+   in Terminal.app (rule 8).
+5. **Running `start` from Terminal.app** (exit 42) — only when the assistant's own shell is sandboxed:
    multi-coding-harness-compare creates a Seatbelt sandbox per evaluation, and macOS refuses a nested
    one. Every other step works from the sandboxed shell.
-5. **Approving the shared test review** in the web UI on the first comparison. Development stops at
+6. **Approving the shared test review** in the web UI on the first comparison. Development stops at
    `waiting_test_review` by design.
 
 ---
@@ -151,7 +167,8 @@ git clone <repository-url> multi-coding-harness-compare && cd multi-coding-harne
 ```
 
 On a fresh clone this installs Python 3.12, the locked dependencies (`requirements.lock`) and pytest
-(`requirements-dev.lock`) into `.venv`, runs the test suite, copies `deploy.properties.example` to
+(`requirements-dev.lock`) into `.venv`, runs the test suite (later runs skip it while nothing it
+depends on has changed), copies `deploy.properties.example` to
 `deploy.properties`, and stops with **exit 20**: the
 `inputs` line lists every key still unanswered in `missing` and the question for each in
 `questions`. If uv is missing it stops with exit 10 first — re-run with `--install-uv`.
@@ -173,11 +190,46 @@ report is `.bootstrap/preflight.json`; each check has `id`, `status`, `detail`, 
 preflight line itself carries `failed_checks` (each failed check's `id`, `gate`, `detail` and exact
 `fix`) and `warnings`; its `fix` joins the failed checks' fixes.
 
-### Step 3 — Act on the exit code, then re-run the same command
+### Step 3 — The human reviews `deploy.properties`
+
+This is a human-in-the-loop gate, and it is required: do not act on preflight's result, and never
+deploy, until the human confirms the file. Show the human its path and its values (comments and blank
+lines removed):
+
+```bash
+grep -Ev '^[[:space:]]*(#|$)' deploy.properties
+```
+
+Ask the human to confirm that `deploy.properties` is in place, reviewed and accurate. They check in
+particular:
+
+- `AWS_PROFILE` and `AWS_REGION` name the intended account and region;
+- `S3_BUCKET`, `ARTIFACT_S3_URI` and `AGENTCORE_TRANSFER_S3_URI` are the intended bucket and prefixes;
+- `AGENTCORE_RUNTIME_NAME_PREFIX`, `AGENTCORE_EXECUTION_ROLE_NAME` and `AGENTCORE_INLINE_POLICY_NAME`
+  are the intended names: new names create new AWS resources, and an existing deployment's names
+  reuse it;
+- `SERVICE_PORT` is not used by another installation that is still running;
+- `RUNTIME`, `AUTO_APPROVE`, `REPOSITORY_ROOTS` and any model choices are what they want.
+
+Wait for an explicit confirmation. If the human corrects a value, record it with
+`./bootstrap.sh --set KEY=VALUE`, show the values again, and wait for confirmation again.
+
+### Step 4 — Act on the exit code, then re-run the same command
 
 Repeat until exit 0. Each re-run skips what is already done.
 
-### Step 4 — Start the services and hand off the URL
+**Exit 41 (deploy needed).** After the human has confirmed `deploy.properties` (Step 3) and authorized
+the deploy, the preferred step is for the human to run it themselves:
+
+- in an assistant that runs `!`-prefixed input as a shell command (for example Claude Code):
+  `! ./bootstrap.sh --deploy --start`
+- otherwise, in Terminal.app in the clone: `./bootstrap.sh --deploy --start`
+
+This deploys the runtimes and starts the services in one run. Continue from the lines it prints: on
+exit 0 the `start` line carries the URL to hand off (Step 5). Pass `--deploy` yourself only when the
+human asks you to and your tool permissions allow it.
+
+### Step 5 — Start the services and hand off the URL
 
 ```bash
 ./bootstrap.sh --start; echo "exit=$?"
@@ -189,7 +241,7 @@ open a browser yourself and do not copy the token anywhere else. Exit 42 instead
 sandboxed: give the human the printed command for Terminal.app. Repeating `start` does not
 duplicate a listener or worker.
 
-### Step 5 — First comparison
+### Step 6 — First comparison
 
 ```bash
 ID=$(.venv/bin/multi-coding-harness-compare demo | .venv/bin/python -c 'import json,sys; print(json.load(sys.stdin)["comparison_id"])')
@@ -197,7 +249,7 @@ ID=$(.venv/bin/multi-coding-harness-compare demo | .venv/bin/python -c 'import j
 ```
 
 Poll the second command every minute rather than watching. When it prints `waiting_test_review`, ask
-the human to approve the shared test review in the UI (gate 5). When it prints a final status,
+the human to approve the shared test review in the UI (gate 6). When it prints a final status,
 `.venv/bin/multi-coding-harness-compare export "$ID" --output report.json` writes the full report;
 verify three implementations and real acceptance evidence.
 
@@ -222,7 +274,7 @@ verify three implementations and real acceptance evidence.
 | 32 | doctor | blockers remain | read `.bootstrap/doctor.json`; each blocker names its remedy. After an `--offline` run, re-run without it: preflight then names who acts on each |
 | 33 | start | the services did not start | read `.arena/api.log` and `.arena/worker.log` |
 | 40 | any | a human must act — includes a `configuration-loads` failure when a typed key (e.g., `AGENTCORE_RUNTIME_NAME_PREFIX`) already in `deploy.properties` has an invalid value | relay the `fix` of each `failed_checks` entry whose `gate` is `human`, including the suggested corrected value; apply those whose `gate` is `assistant`; wait; re-run |
-| 41 | preflight | AgentCore runtimes are not deployed, or the cached ones belong to another region, account, name prefix or transfer prefix | ask for authorization; then re-run with `--deploy` |
+| 41 | preflight | AgentCore runtimes are not deployed, or the cached ones belong to another region, account, name prefix or transfer prefix, or run another harness version than `CLAUDE_HARNESS_VERSION`, `CODEX_HARNESS_VERSION` or `KIRO_HARNESS_VERSION` names (an in-place upgrade) | have the human confirm `deploy.properties` (Step 3) and authorize the deploy; preferred: the human runs `! ./bootstrap.sh --deploy --start` (or the same command without `!` in Terminal.app); otherwise re-run with `--deploy` |
 | 42 | start | this shell is sandboxed | give the human the printed command for Terminal.app |
 
 Reports from the last run are under `.bootstrap/` (`preflight.json`, `setup.json`, `probe.json`,
@@ -235,12 +287,12 @@ Reports from the last run are under `.bootstrap/` (`preflight.json`, `setup.json
 |---|---|---|
 | host | macOS, `sandbox-exec`, Xcode Command Line Tools, uv | never |
 | install | `uv venv --python 3.12`; `uv pip install -r requirements.lock -r requirements-dev.lock`; editable install | never (it is idempotent) |
-| tests | `pytest tests`; the `tests/*.cjs` UI tests when Node.js is present; native-supervision tests skip themselves in a sandboxed shell | `--skip-tests` |
+| tests | `pytest tests`; the `tests/*.cjs` UI tests when Node.js is present; native-supervision tests skip themselves in a sandboxed shell | `--skip-tests`, or nothing changed since the last passing run: the same commit, uncommitted and untracked files, lockfiles and Python (`.bootstrap/tests.stamp`; delete it to force a run) |
 | inputs | `multi-coding-harness-compare inputs`: creates `deploy.properties` from the example; applies `--set` (refusing unknown keys and multi-line values, exit 2); stops with exit 20 while any value is still a placeholder (`YOUR_…`, `/absolute/path/to/…`) | never |
 | preflight | `multi-coding-harness-compare preflight` — read-only | never (`--offline` skips its AWS checks) |
 | setup | `multi-coding-harness-compare setup`, answered entirely from `deploy.properties` | `config.toml` exists and `--reconfigure` is not given |
 | deploy | `agentcore-deploy` | `--deploy` not given, or `RUNTIME` is not `agentcore` |
-| probe | `agentcore-probe` | `RUNTIME` is not `agentcore` |
+| probe | `agentcore-probe`; a passing probe is reused for up to 4 hours while `agentcore-runtimes.json` and the AgentCore settings are unchanged (a deploy rewrites that file, so it always probes again) | `RUNTIME` is not `agentcore` |
 | doctor | `multi-coding-harness-compare doctor` | never |
 | start | `multi-coding-harness-compare start` | `--start` not given |
 

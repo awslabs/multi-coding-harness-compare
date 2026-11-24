@@ -20,7 +20,8 @@ from .harness_tests import (MANIFEST_NAME, bounded_log_tail, build_plan, create_
                              enforce_lock, format_fix_feedback, format_repair_feedback, load_manifest)
 from .isolation import execution_runtime, command, copy_tree, immutable, initialize_checkout, make_writable, patch, tree_hash
 from .model_match import model_mismatch
-from .prompts import TEMPLATE_VERSION, effective_prompt, follow_ups, for_harness
+from .participants import participants_of, slot_label
+from .prompts import TEMPLATE_VERSION, effective_prompt, follow_ups, for_participant
 from .service import Service
 from .artifact_storage import StorageError, remove_tree
 from .artifact_readiness import RECOVERABLE
@@ -509,14 +510,20 @@ class Worker:
             spec = {**comparison, "prompt": frozen["task"], "answers": frozen["answers"],
                     "spec_version": version, "plan": frozen.get("plan"),
                     "development_plan": frozen.get("development_plan")}
-        addressed = for_harness(spec, run["harness"])
+        addressed = for_participant(spec, run)
         addressed["coding_criteria_filtered"] = (spec.get("coding_criteria_filtered", False)
                                                  or spec.get("answers", []) != addressed["answers"])
         return addressed
 
+    def run_label(self, run):
+        """The run's slot as the comparison shows it, also for comparisons saved before slots."""
+        c = self.store.detail(run["comparison_id"])
+        return next(slot_label(p) for p in participants_of(c, c["runs"]) if p["run_id"] == run["id"])
+
     def retain_previous_implementation(self, run_id, version):
-        note = (f"Implementation saved for specification v{version}. A follow-up sent to other harnesses "
-                "changed the shared evaluation; this harness was not sent that follow-up.")
+        label = self.run_label(self.store.get("run", run_id))
+        note = (f"Implementation saved for specification v{version}. A follow-up sent to other slots "
+                f"changed the shared evaluation; {label} was not sent that follow-up.")
         self.store.transition(run_id, "evaluated_incomplete", evaluation=None,
                               note=note, evaluation_scope_note=note)
 
@@ -692,7 +699,7 @@ class Worker:
             raise RuntimeError("A persistent worker already owns this data directory")
         self.store.put("system", {"id": "worker", "pid": os.getpid(), "heartbeat": now(),
                                  "instance_id": self.instance_id, "test_coverage_version": 1,
-                                 "harness_selection_version": 1,
+                                 "harness_selection_version": 1, "participant_selection_version": 1,
                                  "evaluator_version": EVALUATOR_VERSION})
         if self.storage.enabled:
             self.recovery_progress(status="running", phase="stopping_interrupted_jobs",
@@ -711,7 +718,7 @@ class Worker:
             while True:
                 self.store.put("system", {"id": "worker", "pid": os.getpid(), "heartbeat": now(),
                     "instance_id": self.instance_id, "test_coverage_version": 1,
-                    "harness_selection_version": 1,
+                    "harness_selection_version": 1, "participant_selection_version": 1,
                     "evaluator_version": EVALUATOR_VERSION,
                     "comparison_capacity": self.config.max_parallel_comparisons,
                     "harness_capacity": 3 * self.config.max_parallel_comparisons})
@@ -780,10 +787,9 @@ class Worker:
                         seen = first.get("seen", [first["reported"]] if current.get("model_mismatch") else [])
                         if m not in seen:
                             self.store.update("run", run["id"], model_mismatch={**first, "seen": [*seen, m]})
-                            harness = run["harness"].capitalize()
                             self.store.event(run["comparison_id"], "model_mismatch", {
                                 "requested": r, "reported": m,
-                                "message": (f"{harness} ran {m} instead of the requested {r}. "
+                                "message": (f"{self.run_label(run)} ran {m} instead of the requested {r}. "
                                             "Its own settings or a managed policy chose the model.")},
                                 run["id"])
                 elif kind == "usage":
@@ -941,7 +947,7 @@ class Worker:
                 current_spec = self.store.get("comparison", spec["id"])
                 current_run = self.store.get("run", run_id)
                 if phase != "clarify" and (self.requested_version(current_run, current_spec) != spec["spec_version"] or any(
-                        fu["id"] not in sent for fu in follow_ups(for_harness(current_spec, run["harness"])))):
+                        fu["id"] not in sent for fu in follow_ups(for_participant(current_spec, run)))):
                     self.store.transition(run_id, "ready", note="Shared requirements changed; resuming this session against the new specification.")
                     return "revised"
                 activity = "processing native clarification requests"

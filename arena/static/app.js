@@ -20,8 +20,13 @@ const testCoverageOptions = [
 let testReviewSignature = "";
 let connected = false, connecting = false;
 let taskSubmitting = false;
+// Follow-up recipients per comparison: the run IDs switched ON.
 const harnessDrafts = new Map();
 let harnessSelectionSignature = "";
+// The new comparison's slots: {key, harness, model, effort, configuration, on}. Keys name the
+// slot's controls and stay stable when other slots are added or removed.
+const maxSlots = 3;
+let slotDrafts = [], slotKeys = 0;
 let selected = localStorage.getItem("arena-comparison"), refreshTimer = null, questionSignature = "";
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const text = (s) => String(s ?? "").replaceAll("_", " ");
@@ -41,80 +46,174 @@ function testCoverageChoices(name, value) {
 function testCoverageAvailable() {
   return system?.test_coverage?.supported === true && system.test_coverage.worker_ready;
 }
-function availableHarnesses() {
-  return Object.keys(names).filter(h => !current || current.runs?.some(run => run.harness === h));
-}
+// Slot requests need an API and worker that announce comparison slots; an older API would
+// ignore them and start every harness with its default model.
 function harnessSelectionAvailable() {
-  return system?.harness_selection?.supported === true && system.harness_selection.worker_ready === true;
+  return system?.participant_selection?.supported === true && system.participant_selection.worker_ready === true;
 }
-function selectedHarnesses() {
-  const key = current?.id || "new", available = availableHarnesses();
-  if(!harnessDrafts.has(key)) harnessDrafts.set(key, available);
-  return harnessDrafts.get(key).filter(h => available.includes(h));
+function newSlot(harness) {
+  return {key: `s${++slotKeys}`, harness, model: "", effort: "", configuration: null, on: true};
 }
-function harnessNames(harnesses) {
-  return harnesses.map(h => names[h]).filter(Boolean).join(", ");
+function draftSlots() {
+  if(!slotDrafts.length) slotDrafts = Object.keys(names).map(h => newSlot(h));
+  return slotDrafts;
 }
-function syncHarnessModelControls() {
-  const chosen = selectedHarnesses();
-  for(const h of Object.keys(names)) {
-    const enabled = chosen.includes(h);
-    $("model-field-" + h)?.classList.toggle("harness-off", !enabled);
-    if($("model-" + h)) $("model-" + h).disabled = !enabled;
-    if($("effort-" + h)) $("effort-" + h).disabled = !enabled || $("effort-" + h)._supportsEffort === false;
+function draftSlot(key) {
+  return draftSlots().find(slot => slot.key === key);
+}
+// A participant is a run: slot order, or the harness order for comparisons saved before slots.
+function slotRuns() {
+  const order = Object.keys(names), place = run => run.slot ?? order.indexOf(run.harness);
+  return [...(current?.runs || [])].sort((a, b) => place(a) - place(b));
+}
+function slotLabel(run) {
+  // By ID: a run held from before a refresh is not the same object as the current one.
+  return `Slot ${run.slot ?? slotRuns().findIndex(item => item.id === run.id) + 1} · ${names[run.harness]} · ${run.requested_model || "Default model"}`;
+}
+// The same routing as the API: by run ID, else by harness name (older records), else every run.
+function addressedTo(record, run) {
+  return record.participant_ids ? record.participant_ids.includes(run?.id)
+    : record.harnesses ? record.harnesses.includes(run?.harness) : true;
+}
+function recipientNames(record) {
+  return slotRuns().filter(run => addressedTo(record, run)).map(slotLabel).join(", ");
+}
+function followUpRecipients() {
+  const ids = slotRuns().map(run => run.id);
+  if(!harnessDrafts.has(current.id)) harnessDrafts.set(current.id, ids);
+  return ids.filter(id => harnessDrafts.get(current.id).includes(id));
+}
+function selectedCount() {
+  return current ? followUpRecipients().length : draftSlots().filter(slot => slot.on).length;
+}
+function slotCard(slot, number, slots) {
+  const k = esc(slot.key), h = slot.harness, locked = !slot.on || taskSubmitting;
+  const entry = modelCatalogue?.harnesses?.[h], configured = entry?.configured_default || system?.harnesses?.[h]?.model;
+  const choices = entry?.models || [], missing = slot.model && !choices.some(m => m.id === slot.model);
+  const removable = !taskSubmitting && slots.length > 1 && !(slot.on && selectedCount() === 1);
+  return `<div id="slot-${k}" class="slot-card ${esc(h)}${slot.on?"":" harness-off"}"><button id="slot-toggle-${k}" type="button" role="switch" aria-checked="${slot.on}" aria-label="Slot ${number} receives this prompt" aria-describedby="harness-selection-help" class="harness-toggle ${esc(h)}${slot.on?" is-on":""}" ${taskSubmitting?"disabled":""}><span class="harness-toggle-name"><span aria-hidden="true">${icons[h]}</span>Slot ${number}</span><span class="harness-toggle-state" aria-hidden="true">${slot.on?"ON":"OFF"}<span class="switch-track"></span></span></button>` +
+    `<label for="slot-harness-${k}">Harness</label><select id="slot-harness-${k}" aria-label="Slot ${number} harness" ${locked?"disabled":""}>${Object.keys(names).map(x => `<option value="${esc(x)}">${esc(names[x])}</option>`).join("")}</select>` +
+    `<label for="slot-model-${k}">Model ID</label><select id="slot-model-${k}" aria-label="Slot ${number} model ID" aria-describedby="slot-help-${k}" ${locked?"disabled":""}><option value="">${esc(configured ? `Configured default · ${configured}` : "Native default")}</option>${choices.map(m => `<option value="${esc(m.id)}">${esc(m.id)}${m.name !== m.id ? ` · ${esc(m.name)}` : ""}</option>`).join("")}${missing ? `<option value="${esc(slot.model)}" disabled>${esc(slot.model)} · no longer listed</option>` : ""}</select>` +
+    `<select id="slot-effort-${k}" aria-label="Slot ${number} effort"></select><div class="config-choice-row"><label for="slot-config-${k}">Configuration</label><select id="slot-config-${k}" aria-label="Slot ${number} configuration" aria-describedby="slot-config-desc-${k}"><option value="default">Default (operator config)</option><option value="overrides">Overrides only</option><option value="none">None (clean HOME)</option></select><p id="slot-config-desc-${k}" class="subtle config-choice-desc"></p></div>` +
+    `<p id="slot-help-${k}"></p><button id="slot-remove-${k}" type="button" class="text-button slot-remove" ${removable?"":"disabled"}>Remove slot</button></div>`;
+}
+function bindSlot(slot) {
+  const k = slot.key;
+  $("slot-toggle-" + k).onclick = () => toggleSlot(k);
+  $("slot-harness-" + k).value = slot.harness;
+  $("slot-harness-" + k).onchange = () => {
+    if(taskSubmitting) return;
+    // Model and effort belong to the harness, so only this slot's are reset.
+    Object.assign(slot, {harness: $("slot-harness-" + k).value, model: "", effort: ""});
+    slotsChanged();
+    $("slot-harness-" + k)?.focus?.();
+  };
+  $("slot-model-" + k).value = slot.model;
+  $("slot-model-" + k).onchange = () => {
+    slot.model = $("slot-model-" + k).value;
+    renderEffort(k, slot.effort); modelHelp(k); renderPanels(); renderTable();
+  };
+  $("slot-effort-" + k).onchange = () => { slot.effort = $("slot-effort-" + k).value; renderPanels(); };
+  $("slot-config-" + k).onchange = () => { slot.configuration = $("slot-config-" + k).value; };
+  $("slot-remove-" + k).onclick = () => removeSlot(k);
+  renderEffort(k, slot.effort);
+  modelHelp(k);
+}
+function slotsChanged() {
+  renderHarnessSelection();
+  updateTestCoverageAvailability();
+  if(!current) { renderPanels(); renderTable(); }
+}
+function toggleSlot(key) {
+  const slot = draftSlot(key);
+  if(taskSubmitting || current || !slot) return;
+  if(slot.on && selectedCount() === 1) {
+    $("harness-selection-status").textContent = "Keep at least one comparison slot ON.";
+    return;
   }
-  renderConfigChoices();
+  slot.on = !slot.on;
+  slotsChanged();
+  $("slot-toggle-" + key)?.focus?.();
+}
+function addSlot() {
+  const slots = draftSlots();
+  if(taskSubmitting || current) return;
+  if(slots.length >= maxSlots) {
+    $("harness-selection-status").textContent = "Maximum 3 comparison slots.";
+    return;
+  }
+  const slot = newSlot("codex");
+  slots.push(slot);
+  slotsChanged();
+  $("slot-harness-" + slot.key)?.focus?.();
+}
+function removeSlot(key) {
+  const slots = draftSlots(), index = slots.findIndex(slot => slot.key === key);
+  if(taskSubmitting || current || index < 0 || slots.length === 1) return;
+  if(slots[index].on && selectedCount() === 1) {
+    $("harness-selection-status").textContent = "Keep at least one comparison slot ON.";
+    return;
+  }
+  slots.splice(index, 1);
+  slotsChanged();
+  $("slot-toggle-" + (slots[index] || slots[index - 1]).key)?.focus?.();
+}
+function toggleRecipient(id) {
+  if(taskSubmitting || !current) return;
+  const chosen = followUpRecipients();
+  if(chosen.includes(id) && chosen.length === 1) {
+    $("harness-selection-status").textContent = "Keep at least one comparison slot ON.";
+    return;
+  }
+  harnessDrafts.set(current.id, chosen.includes(id) ? chosen.filter(value => value !== id) : [...chosen, id]);
+  renderHarnessSelection();
+  updateTestCoverageAvailability();
+  $("slot-toggle-" + id)?.focus?.();
 }
 function renderHarnessSelection() {
-  const chosen = selectedHarnesses(), available = availableHarnesses();
-  const signature = JSON.stringify([current?.id, chosen, available, taskSubmitting]);
+  const slots = current ? [] : draftSlots(), runs = current ? slotRuns() : [];
+  const chosen = current ? followUpRecipients() : [];
+  const signature = JSON.stringify([current?.id, chosen, runs.map(run => [run.id, slotLabel(run)]),
+    slots.map(slot => [slot.key, slot.harness, slot.on]), taskSubmitting]);
   const controls = $("harness-toggles");
   if(controls && harnessSelectionSignature !== signature) {
     harnessSelectionSignature = signature;
-    controls.innerHTML = Object.keys(names).map(h => {
-      const enabled = chosen.includes(h), unavailable = !available.includes(h);
-      return `<button id="harness-toggle-${h}" type="button" role="switch" aria-checked="${enabled}" aria-label="${esc(names[h])}" aria-describedby="harness-selection-help${unavailable?` harness-unavailable-${h}`:""}" class="harness-toggle ${h}${enabled?" is-on":""}" ${unavailable || taskSubmitting?"disabled":""}><span class="harness-toggle-name"><span aria-hidden="true">${icons[h]}</span>${esc(names[h])}</span><span class="harness-toggle-state" aria-hidden="true">${enabled?"ON":"OFF"}<span class="switch-track"></span></span>${unavailable?`<small id="harness-unavailable-${h}">Not in this comparison</small>`:""}</button>`;
-    }).join("");
-    for(const h of Object.keys(names)) {
-      $("harness-toggle-" + h).onclick = () => {
-        if(taskSubmitting || !availableHarnesses().includes(h)) return;
-        const selected = selectedHarnesses();
-        if(selected.includes(h) && selected.length === 1) {
-          $("harness-selection-status").textContent = "Keep at least one coding harness ON.";
-          return;
-        }
-        harnessDrafts.set(current?.id || "new", selected.includes(h) ? selected.filter(value => value !== h) : [...selected, h]);
-        renderHarnessSelection();
-        updateTestCoverageAvailability();
-        if(!current) { renderPanels(); renderTable(); }
-        $("harness-toggle-" + h)?.focus?.();
-      };
-    }
+    controls.innerHTML = current ? runs.map(run => {
+      const enabled = chosen.includes(run.id), id = esc(run.id), label = esc(slotLabel(run));
+      return `<button id="slot-toggle-${id}" type="button" role="switch" aria-checked="${enabled}" aria-label="${label} receives this follow-up" aria-describedby="harness-selection-help" class="harness-toggle ${esc(run.harness)}${enabled?" is-on":""}" ${taskSubmitting?"disabled":""}><span class="harness-toggle-name"><span aria-hidden="true">${icons[run.harness]}</span>${label}</span><span class="harness-toggle-state" aria-hidden="true">${enabled?"ON":"OFF"}<span class="switch-track"></span></span></button>`;
+    }).join("") : slots.map((slot, index) => slotCard(slot, index + 1, slots)).join("");
+    if(current) for(const run of runs) $("slot-toggle-" + run.id).onclick = () => toggleRecipient(run.id);
+    else for(const slot of slots) bindSlot(slot);
   }
+  const on = selectedCount();
   $("harness-selection-help").textContent = current
-    ? "Only harnesses switched ON receive this follow-up. Turning one OFF does not cancel work already in progress."
-    : "Only harnesses switched ON receive this prompt and start coding.";
-  $("harness-selection-status").textContent = chosen.length
-    ? `${chosen.length} harness${chosen.length === 1?"":"es"} ON · Keep at least one ON.`
-    : "Select at least one coding harness to continue.";
-  $("follow-up-banner").textContent = `Follow-up to: ${harnessNames(chosen) || "choose a coding harness"}`;
-  syncHarnessModelControls();
+    ? "Only slots switched ON receive this follow-up. Turning one OFF does not cancel work already in progress."
+    : "Only slots switched ON receive this prompt and start coding. A harness may fill several slots, each with its own model.";
+  $("harness-selection-status").textContent = current
+    ? `${on} slot${on === 1?"":"s"} ON · Keep at least one ON.`
+    : `${slots.length} of ${maxSlots} slots · ${on} ON`;
+  $("slot-actions").classList.toggle("hidden", !!current);
+  $("add-slot").disabled = taskSubmitting || slots.length >= maxSlots;
+  $("add-slot").onclick = addSlot;
+  $("slot-limit").classList.toggle("hidden", slots.length < maxSlots);
+  if(current) $("follow-up-banner").textContent = `Follow-up to: ${recipientNames({participant_ids: chosen})}`;
+  renderConfigChoices();
 }
 function updateTestCoverageAvailability() {
   const available = testCoverageAvailable();
   const selectionAvailable = harnessSelectionAvailable();
   $("harness-selection-availability").textContent = selectionAvailable ? "" :
-    "Restart the API and idle worker to enable coding harness selection.";
+    "Restart the API and idle worker to enable comparison slots.";
   $("harness-selection-availability").classList.toggle("hidden", selectionAvailable);
   $("test-coverage-status").classList.toggle("hidden", available);
   $("test-coverage-status").textContent = available ? "" :
     "Restart the API and idle worker to load the test coverage options.";
   $("test-coverage-options").disabled=!available;
   if(!current) {
-    $("submit-task").disabled=!available || !selectionAvailable || taskSubmitting || !selectedHarnesses().length;
+    $("submit-task").disabled=!available || !selectionAvailable || taskSubmitting || !selectedCount();
   } else {
     const reason = followUpBlockedReason();
-    $("submit-task").disabled = taskSubmitting || !selectionAvailable || !!reason || !selectedHarnesses().length;
+    $("submit-task").disabled = taskSubmitting || !selectionAvailable || !!reason || !selectedCount();
     $("follow-up-block-reason").textContent = reason || "";
     $("follow-up-block-reason").classList.toggle("hidden", !reason);
   }
@@ -223,9 +322,11 @@ function artifactLocations(run) {
 function projectOutputSummary(run) {
   const output = run?.project_output;
   if(!output) return "";
-  const label = output.status === "published" ? `Code saved to ${run.harness}/` :
+  // codex/, or codex-2/ for a harness's second slot; records saved before slots used the harness name.
+  const folder = output.folder || run.harness;
+  const label = output.status === "published" ? `Code saved to ${folder}/` :
     output.status === "archived" ? "Code saved in S3" :
-    output.status === "pending" ? `Output folder: ${run.harness}/` :
+    output.status === "pending" ? `Output folder: ${folder}/` :
     output.status === "error" ? "Code folder needs attention" : "Code available in saved snapshot";
   return `<div class="panel-output"><button data-review="${esc(run.id)}" title="${esc(output.path || output.error || "")}">${esc(label)} ↗</button></div>`;
 }
@@ -409,23 +510,26 @@ async function loadHarnessConfig() {
     harnessConfigPlan = null;
   }
 }
+function overridesAvailable(plan) {
+  return !!plan && plan.mode !== "empty private HOME" && plan.sources?.length > 1;
+}
+// A slot's configuration: the user's choice where the harness offers one, else the
+// configured default from the harness-configuration plan.
+function configChoice(slot) {
+  const plan = harnessConfigPlan?.[slot.harness], effectiveDefault = plan?.effective_default_choice;
+  return (overridesAvailable(plan) && slot.configuration) ||
+    (["default","overrides","none"].includes(effectiveDefault) ? effectiveDefault : "default");
+}
 function renderConfigChoices() {
-  // Inject a <select id="config-choice-{h}"> below each model-field for new comparisons
+  // Each slot's configuration select on the new-comparison form
   if(current) return; // only on the new-comparison form
-  for(const h of Object.keys(names)) {
-    const existing = $("config-choice-" + h);
+  for(const slot of draftSlots()) {
+    const existing = $("slot-config-" + slot.key);
     if(!existing) continue;
-    const plan = harnessConfigPlan?.[h];
-    const overridesAvailable = plan && plan.mode !== "empty private HOME" && plan.sources?.length > 1;
-    existing.disabled = !overridesAvailable || !selectedHarnesses().includes(h);
-    // Preselect the configured default from the harness-configuration plan.
-    const effectiveDefault = plan?.effective_default_choice;
-    if(effectiveDefault && ["default","overrides","none"].includes(effectiveDefault)) {
-      // Only preselect if the user has not already changed the value away from the
-      // previous effective default (keep any explicit user choice).
-      if(!existing._userChosen) existing.value = effectiveDefault;
-    }
-    const desc = $("config-choice-desc-" + h);
+    const plan = harnessConfigPlan?.[slot.harness];
+    existing.disabled = !overridesAvailable(plan) || !slot.on || taskSubmitting;
+    existing.value = configChoice(slot);
+    const desc = $("slot-config-desc-" + slot.key);
     if(desc && plan) {
       const hasSrc = plan.sources?.length > 0;
       const readsWs = plan.reads_workstation_folder;
@@ -526,58 +630,32 @@ async function loadJudgeModels(refresh=false) {
     judgeLoading = false; judgeOptionsSignature = ""; renderJudge();
   }
 }
+// The slot composer shows each slot's model list, so a new catalogue renders it again.
 function renderModels() {
-  const previous = Object.fromEntries(Object.keys(names).map(h => [h, $("model-" + h)?.value || ""]));
-  const previousEffort = Object.fromEntries(Object.keys(names).map(h => [h, $("effort-" + h)?.value || ""]));
-  const previousConfiguration = Object.fromEntries(Object.keys(names).map(h => [h, {
-    value: $("config-choice-" + h)?.value, userChosen: $("config-choice-" + h)?._userChosen
-  }]));
-  $("model-selectors").innerHTML = Object.keys(names).map(h => {
-    const entry = modelCatalogue?.harnesses[h], configured = entry?.configured_default || system?.harnesses[h]?.model;
-    const choices = entry?.models || [];
-    const missing = previous[h] && !choices.some(m => m.id === previous[h]);
-    const configChoiceHtml = `<div class="config-choice-row"><label for="config-choice-${esc(h)}">Configuration</label><select id="config-choice-${esc(h)}" aria-describedby="config-choice-desc-${esc(h)}"><option value="default">Default (operator config)</option><option value="overrides">Overrides only</option><option value="none">None (clean HOME)</option></select><p id="config-choice-desc-${esc(h)}" class="subtle config-choice-desc"></p></div>`;
-    return `<div id="model-field-${esc(h)}" class="model-field ${esc(h)}"><label for="model-${esc(h)}"><span>${icons[h]}</span> ${esc(names[h])}</label><select id="model-${esc(h)}" aria-describedby="model-help-${esc(h)}"><option value="">${esc(configured ? `Configured default · ${configured}` : "Native default")}</option>${choices.map(m => `<option value="${esc(m.id)}">${esc(m.id)}${m.name !== m.id ? ` · ${esc(m.name)}` : ""}</option>`).join("")}${missing ? `<option value="${esc(previous[h])}" disabled>${esc(previous[h])} · no longer listed</option>` : ""}</select><select id="effort-${esc(h)}" aria-label="${esc(names[h])} effort"></select>${configChoiceHtml}<p id="model-help-${esc(h)}"></p></div>`;
-  }).join("");
-  for (const h of Object.keys(names)) {
-    $("model-" + h).value = previous[h];
-    renderEffort(h, previousEffort[h]);
-    $("effort-" + h).onchange = () => { if(!current) renderPanels(); };
-    $("model-" + h).onchange = () => { renderEffort(h, $("effort-" + h).value); modelHelp(h); if(!current) renderPanels(); };
-    // Track explicit user choice so renderConfigChoices does not override it.
-    const cc = $("config-choice-" + h);
-    if(cc) {
-      if(previousConfiguration[h].userChosen) {
-        cc.value = previousConfiguration[h].value;
-        cc._userChosen = true;
-      }
-      cc.onchange = () => { cc._userChosen = true; if(!current) renderPanels(); };
-    }
-    modelHelp(h);
-  }
-  // Populate config-choice descriptor text from the last-fetched plan
-  syncHarnessModelControls();
+  harnessSelectionSignature = "";
+  renderHarnessSelection();
 }
-// The effort list follows the picked model (or the configured default): the levels its
+// The effort list follows the slot's model (or the configured default): the levels its
 // native catalogue advertises, or every level when the catalogue does not say.
-function renderEffort(h, keep) {
-  const entry = modelCatalogue?.harnesses[h], select = $("effort-" + h);
-  const id = $("model-" + h).value || entry?.configured_default || system?.harnesses[h]?.model;
+function renderEffort(key, keep) {
+  const slot = draftSlot(key), h = slot.harness;
+  const entry = modelCatalogue?.harnesses?.[h], select = $("slot-effort-" + key);
+  const id = slot.model || entry?.configured_default || system?.harnesses?.[h]?.model;
   const model = entry?.models.find(m => m.id === id);
   const levels = Array.isArray(model?.efforts) ? efforts.filter(e => model.efforts.includes(e)) : efforts;
-  const configured = system?.harnesses[h]?.effort;
+  const configured = system?.harnesses?.[h]?.effort;
   const fallback = configured && levels.includes(configured) ? `Configured effort · ${configured}`
     : model?.default_effort ? `Model's default effort · ${model.default_effort}` : "Model's default effort";
   select.innerHTML = levels.length ? `<option value="">${esc(fallback)}</option>${levels.map(e => `<option value="${esc(e)}">Effort · ${esc(e)}</option>`).join("")}`
     : `<option value="">Effort not supported by this model</option>`;
-  select._supportsEffort = !!levels.length;
-  select.disabled = !levels.length || !selectedHarnesses().includes(h);
+  select.disabled = !levels.length || !slot.on || taskSubmitting;
   select.value = levels.includes(keep) ? keep : "";
+  slot.effort = select.value;
 }
-function modelHelp(h) {
-  const entry = modelCatalogue?.harnesses[h];
-  const chosen = entry?.models.find(m => m.id === $("model-" + h).value);
-  $("model-help-" + h).textContent = [
+function modelHelp(key) {
+  const slot = draftSlot(key), entry = modelCatalogue?.harnesses?.[slot.harness];
+  const chosen = entry?.models.find(m => m.id === slot.model);
+  $("slot-help-" + key).textContent = [
     chosen?.description || (entry ? `${entry.models.length} models · ${entry.source || "Catalogue unavailable"}` : "Reading native model catalogue…"),
     entry?.setup === "existing macOS CLI" ? "Using your existing macOS CLI setup." : "",
     entry?.stale ? "Last available list. " + entry.error : ""
@@ -674,7 +752,7 @@ function activity(run) {
   }).join("") + (run?.evaluation_scope_note ? `<p class="evaluation-scope-note">${esc(run.evaluation_scope_note)}</p>` : "");
 }
 function followUpPanelStatus(run) {
-  const fus = (current?.follow_ups || []).filter(f => !f.harnesses || f.harnesses.includes(run?.harness));
+  const fus = (current?.follow_ups || []).filter(f => addressedTo(f, run));
   if(!fus.length) return "";
   const delivered = new Set(run?.follow_ups_delivered || []);
   const pending = fus.filter(f=>!delivered.has(f.id));
@@ -686,15 +764,20 @@ function followUpPanelStatus(run) {
   if(pending.length) return `<span class="follow-up-status pending">Follow-up pending</span>`;
   return `<span class="follow-up-status delivered">Follow-ups delivered (${fus.length})</span>`;
 }
+// One panel and one results row per slot: a saved comparison's runs, or the draft's slots.
+function slotItems() {
+  return current ? slotRuns().map(run => ({run, harness: run.harness, label: slotLabel(run)}))
+    : draftSlots().map((slot, index) => ({slot, harness: slot.harness,
+      label: `Slot ${index + 1} · ${names[slot.harness]} · ${slot.model || "Default model"}`}));
+}
 function renderPanels() {
-  $("panels").innerHTML = Object.keys(names).map(harness => {
-    const run = current?.runs.find(r => r.harness===harness);
-    if(!run && (current || !selectedHarnesses().includes(harness))) {
-      return `<article class="panel ${esc(harness)} panel-off"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><h3>${esc(names[harness])}</h3><span class="status-badge">OFF</span></div><div class="panel-activity"><div class="empty-activity"><span>${current?"Not in this comparison":"Not selected"}</span><small>${current?"No prompt was sent.":"No prompt will be sent."}</small></div></div></article>`;
+  $("panels").innerHTML = slotItems().map(({run, slot, harness, label}) => {
+    if(slot && !slot.on) {
+      return `<article class="panel ${esc(harness)} panel-off"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><h3>${esc(label)}</h3><span class="status-badge">OFF</span></div><div class="panel-activity"><div class="empty-activity"><span>Not selected</span><small>No prompt will be sent.</small></div></div></article>`;
     }
-    const model = run ? (run.model || run.requested_model || "Native default") : ($("model-" + harness)?.value || system?.harnesses[harness]?.model || "Native default");
-    const effort = run ? run.requested_effort : ($("effort-" + harness)?.value || system?.harnesses[harness]?.effort);
-    return `<article class="panel ${esc(harness)}"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><div><h3>${esc(names[harness])}</h3><small>${esc(model)}${effort ? ` · effort ${esc(effort)}` : ""}</small>${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</div>${badge(run?.status)}</div>${current?.test_review?.failure?`<div class="panel-fail-strip">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></div>`:""}${hasTestStageFailure(run)?`<div class="panel-fail-strip">${esc(run.test_stop_reason.message)}</div>`:""}${testAgentReviewFailure(run)?`<div class="panel-fail-strip">${esc(testAgentReviewFailure(run).message)}</div>`:""}<div class="panel-activity" data-activity="${esc(harness)}">${activity(run)}</div><div class="panel-stats"><div><label>ACTIVE TIME</label><strong>${duration(run?.duration?.active)}</strong></div><div><label>TOKENS ${run?.usage?.completeness==="partial"?"· PARTIAL":""}</label><strong>${tokens(run?.usage?.total)}</strong>${creditsNote(run)}</div><div><label>OVERALL</label><strong>${score(run?.evaluation?.overall)}</strong></div></div>${projectOutputSummary(run)}<div class="panel-footer">${run?`<button data-review="${esc(run.id)}">Inspect run ↗</button>${run.artifacts?.patch?`<a href="/api/runs/${esc(run.id)}/patch">↓ Patch</a>`:""}${terminal.has(run.status)?`<button data-resume="${esc(run.id)}" class="cancel-run" ${artifactRetryAttributes()}>Resume</button>`:`<button data-cancel="${esc(run.id)}" class="cancel-run">Cancel</button>`}`:`<span class="subtle">Isolated checkout · independent session</span>`}${followUpPanelStatus(run)}</div></article>`;
+    const model = run ? (run.model || run.requested_model || "Native default") : (slot.model || system?.harnesses?.[harness]?.model || "Native default");
+    const effort = run ? run.requested_effort : (slot.effort || system?.harnesses?.[harness]?.effort);
+    return `<article class="panel ${esc(harness)}"><div class="panel-header"><div class="harness-icon">${icons[harness]}</div><div><h3>${esc(label)}</h3><small>${esc(model)}${effort ? ` · effort ${esc(effort)}` : ""}</small>${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</div>${badge(run?.status)}</div>${current?.test_review?.failure?`<div class="panel-fail-strip">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></div>`:""}${hasTestStageFailure(run)?`<div class="panel-fail-strip">${esc(run.test_stop_reason.message)}</div>`:""}${testAgentReviewFailure(run)?`<div class="panel-fail-strip">${esc(testAgentReviewFailure(run).message)}</div>`:""}<div class="panel-activity" data-activity="${esc(run?.id || slot.key)}">${activity(run)}</div><div class="panel-stats"><div><label>ACTIVE TIME</label><strong>${duration(run?.duration?.active)}</strong></div><div><label>TOKENS ${run?.usage?.completeness==="partial"?"· PARTIAL":""}</label><strong>${tokens(run?.usage?.total)}</strong>${creditsNote(run)}</div><div><label>OVERALL</label><strong>${score(run?.evaluation?.overall)}</strong></div></div>${projectOutputSummary(run)}<div class="panel-footer">${run?`<button data-review="${esc(run.id)}">Inspect run ↗</button>${run.artifacts?.patch?`<a href="/api/runs/${esc(run.id)}/patch">↓ Patch</a>`:""}${terminal.has(run.status)?`<button data-resume="${esc(run.id)}" class="cancel-run" ${artifactRetryAttributes()}>Resume</button>`:`<button data-cancel="${esc(run.id)}" class="cancel-run">Cancel</button>`}`:`<span class="subtle">Isolated checkout · independent session</span>`}${followUpPanelStatus(run)}</div></article>`;
   }).join("");
   document.querySelectorAll("[data-activity]").forEach(el => el.scrollTop=el.scrollHeight);
   document.querySelectorAll("[data-review]").forEach(el => el.onclick=() => openReview(el.dataset.review));
@@ -715,7 +798,7 @@ function renderQuestions() {
   if(signature===questionSignature) return;
   questionSignature=signature;
   const drafts = Object.fromEntries([...document.querySelectorAll("[data-answer]")].map(el=>[el.dataset.answer,el.value]));
-  $("questions").innerHTML = qs.map(q => `<form class="question-card" data-question="${esc(q.id)}"><div class="origin">${[...new Set(q.mappings.map(m=>esc(names[m.harness])))].join(" + ")} · ${q.kind==="approval"?"APPROVAL REQUIRED":"SHARED CLARIFICATION"}</div><h3>${esc(q.question)}</h3>${q.choices.length?`<div class="choices">${q.choices.map((c,i)=>`<label><input type="radio" name="choice-${esc(q.id)}" value="${esc(c)}"> ${esc(c)}</label>`).join("")}</div>`:""}${q.schema?`<details><summary>Required JSON schema</summary><pre>${pretty(q.schema)}</pre></details>`:""}<div class="answer-row"><input data-answer="${esc(q.id)}" placeholder="${q.schema?"Enter a JSON object matching the schema":"Choose an option or enter your answer…"}" value="${esc(drafts[q.id]||"")}" aria-label="Answer"><button type="submit">Send answer ↗</button></div></form>`).join("");
+  $("questions").innerHTML = qs.map(q => `<form class="question-card" data-question="${esc(q.id)}"><div class="origin">${[...new Set(q.mappings.map(m=>{const run=current.runs.find(r=>r.id===m.run_id);return esc(run?slotLabel(run):names[m.harness]);}))].join(" + ")} · ${q.kind==="approval"?"APPROVAL REQUIRED":"SHARED CLARIFICATION"}</div><h3>${esc(q.question)}</h3>${q.choices.length?`<div class="choices">${q.choices.map((c,i)=>`<label><input type="radio" name="choice-${esc(q.id)}" value="${esc(c)}"> ${esc(c)}</label>`).join("")}</div>`:""}${q.schema?`<details><summary>Required JSON schema</summary><pre>${pretty(q.schema)}</pre></details>`:""}<div class="answer-row"><input data-answer="${esc(q.id)}" placeholder="${q.schema?"Enter a JSON object matching the schema":"Choose an option or enter your answer…"}" value="${esc(drafts[q.id]||"")}" aria-label="Answer"><button type="submit">Send answer ↗</button></div></form>`).join("");
   document.querySelectorAll("[data-question]").forEach(form => form.onsubmit=async event=>{
     event.preventDefault();
     const answer=form.querySelector("[data-answer]").value.trim() || form.querySelector("input[type=radio]:checked")?.value;
@@ -873,10 +956,10 @@ function renderTestReview() {
   };
 }
 function renderTable() {
-  $("comparison-table").innerHTML = Object.keys(names).map(harness=>{
-    const run=current?.runs.find(r=>r.harness===harness), result=run?.evaluation;
-    if(!run && (current || !selectedHarnesses().includes(harness))) {
-      return `<tr class="harness-off"><td>${esc(names[harness])}</td><td colspan="14">${current?"Not in this comparison":"OFF · Not selected"}</td></tr>`;
+  $("comparison-table").innerHTML = slotItems().map(({run, slot, label})=>{
+    const result=run?.evaluation;
+    if(slot && !slot.on) {
+      return `<tr class="harness-off"><td>${esc(label)}</td><td colspan="14">OFF · Not selected</td></tr>`;
     }
     const checks=(run?.evidence?.checks || []).filter(c=>c.status!=="not_applicable");
     const passed=checks.filter(c=>c.status==="passed").length;
@@ -885,9 +968,9 @@ function renderTable() {
     const gapSummary = gaps.length ? `${gaps.length} verification gap${gaps.length===1?"":"s"}` : result ? "None" : "Awaiting evidence";
     const versionNote = run && run.spec_version !== current.spec_version ? `<small>Earlier specification v${esc(run.spec_version)}</small>` :
       result && current.test_review && result.test_review_id!==current.test_review.id ? "<small>Earlier test review</small>" : "";
-    const outcomes = checks.length ? `<button type="button" class="test-outcomes-link" data-evidence="${esc(run.id)}" aria-label="View test outcomes for ${esc(names[harness])}">${passed}/${checks.length} checks passed ↗</button>` : "Not run";
-    const scopeNote = run?.evaluation_scope_note ? `<small class="evaluation-scope-note">Implementation saved · different follow-up requirements. <button type="button" class="test-outcomes-link" data-evidence="${esc(run.id)}" aria-label="View verification scope for ${esc(names[harness])}">Details ↗</button></small>` : "";
-    return `<tr><td>${esc(names[harness])}<small>${esc(run?.model || (run?.requested_model ? "Requested: " + run.requested_model : "Not reported"))}</small>${versionNote}${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</td><td title="${esc(current?.prompt || "")}">${current ? esc(current.prompt.slice(0,25))+(current.prompt.length>25?"…":"") : "—"}</td><td>${badge(run?.status)}${scopeNote}${current?.test_review?.failure?`<small class="test-fail-cause">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></small>`:""}${hasTestStageFailure(run)?`<small class="test-fail-cause">${esc(run.test_stop_reason.message)}</small>`:""}</td><td class="metric">${score(result?.accuracy?.score)}</td><td class="metric">${score(result?.relevance?.score)}</td><td class="metric">${score(result?.tests?.score)}</td><td class="metric">${score(result?.overall)}</td><td>${outcomes}</td><td title="${esc(gaps.join("\n"))}">${esc(gapSummary)}</td><td title="${esc(run?.usage?.unavailable_reason || "")}">${tokens(run?.usage?.total)}</td><td>${usageLabel(run)}</td><td>${duration(run?.duration?.active)}</td><td>${duration(run?.duration?.user_wait)}</td><td>${duration(run?.duration?.evaluation)}</td><td>${duration(run?.duration?.total)}</td></tr>`;
+    const outcomes = checks.length ? `<button type="button" class="test-outcomes-link" data-evidence="${esc(run.id)}" aria-label="View test outcomes for ${esc(label)}">${passed}/${checks.length} checks passed ↗</button>` : "Not run";
+    const scopeNote = run?.evaluation_scope_note ? `<small class="evaluation-scope-note">Implementation saved · different follow-up requirements. <button type="button" class="test-outcomes-link" data-evidence="${esc(run.id)}" aria-label="View verification scope for ${esc(label)}">Details ↗</button></small>` : "";
+    return `<tr><td>${esc(label)}<small>${esc(run?.model || (run?.requested_model ? "Requested: " + run.requested_model : "Not reported"))}</small>${versionNote}${run?.model_mismatch?`<small class="model-mismatch">Ran ${esc(run.model_mismatch.reported)} instead of the requested ${esc(run.model_mismatch.requested)}</small>`:""}</td><td title="${esc(current?.prompt || "")}">${current ? esc(current.prompt.slice(0,25))+(current.prompt.length>25?"…":"") : "—"}</td><td>${badge(run?.status)}${scopeNote}${current?.test_review?.failure?`<small class="test-fail-cause">${esc(current.test_review.failure.stage==="test proposal"?"Test proposal":"Test development")} failed: ${esc(current.test_review.failure.cause)} <a href="#test-review-failure" class="test-fail-link">Details ↓</a></small>`:""}${hasTestStageFailure(run)?`<small class="test-fail-cause">${esc(run.test_stop_reason.message)}</small>`:""}</td><td class="metric">${score(result?.accuracy?.score)}</td><td class="metric">${score(result?.relevance?.score)}</td><td class="metric">${score(result?.tests?.score)}</td><td class="metric">${score(result?.overall)}</td><td>${outcomes}</td><td title="${esc(gaps.join("\n"))}">${esc(gapSummary)}</td><td title="${esc(run?.usage?.unavailable_reason || "")}">${tokens(run?.usage?.total)}</td><td>${usageLabel(run)}</td><td>${duration(run?.duration?.active)}</td><td>${duration(run?.duration?.user_wait)}</td><td>${duration(run?.duration?.evaluation)}</td><td>${duration(run?.duration?.total)}</td></tr>`;
   }).join("");
   document.querySelectorAll("[data-evidence]").forEach(el =>
     el.onclick=()=>openReview(el.dataset.evidence, "evidence").catch(e=>toast(e.message)));
@@ -911,28 +994,28 @@ function recommendationText(comparison) {
   const verified=scored.filter(r=>r.evaluation.verified_complete);
   const ranked=[...(verified.length?verified:scored)].sort((a,b)=>b.evaluation.overall-a.evaluation.overall);
   const best=ranked[0], overall=score(best.evaluation.overall);
-  if(!verified.length) return `No implementation is ready to recommend yet. ${names[best.harness]} leads at ${overall}/100, but still has failed or unverified requirements.`;
+  if(!verified.length) return `No implementation is ready to recommend yet. ${slotLabel(best)} leads at ${overall}/100, but still has failed or unverified requirements.`;
   const tied=ranked.filter(r=>Math.abs(r.evaluation.overall-best.evaluation.overall)<.05);
   let message;
   if(tied.length>1) {
-    message=`Choose ${tied.map(r=>names[r.harness]).join(" or ")}: they tie at ${overall}/100 and satisfy all required checks.`;
+    message=`Choose ${tied.map(slotLabel).join(" or ")}: they tie at ${overall}/100 and satisfy all required checks.`;
   } else {
     const checks=(best.evidence?.checks || []).filter(c=>c.status!=="not_applicable"), passed=checks.filter(c=>c.status==="passed").length;
     const evidence=checks.length?`${passed}/${checks.length} checks passed`:"all required criteria verified";
-    message=`Choose ${names[best.harness]} for this task: ${evidence} and the best verified overall score (${overall}/100).`;
+    message=`Choose ${slotLabel(best)} for this task: ${evidence} and the best verified overall score (${overall}/100).`;
   }
   if(scored.length<comparison.runs.length || runs.some(r=>!terminal.has(r.status))) {
     const timedOut=runs.filter(r=>r.evaluation?.overall==null &&
       String(r.evaluation?.relevance?.gap || "").includes("did not respond within"));
     message+=timedOut.length ?
-      ` Provisional: ${timedOut.map(r=>names[r.harness]).join(" and ")}’s judge timed out.` :
+      ` Provisional: ${timedOut.map(slotLabel).join(" and ")}’s judge timed out.` :
       " Provisional: other results are still incomplete.";
   }
   return message;
 }
 function render() {
   $("page-title").textContent=current?`Comparison ${current.id.slice(0,8)}`:"New comparison";
-  $("conversation").innerHTML=current?`<div class="conversation-task">${esc(current.prompt)}</div>${current.answers.map(a=>{const fu=a.kind==="follow_up"||a.question==="User specification revision";return`<div class="conversation-answer${fu?" follow-up":""}"><small>${fu?`Follow-up to ${esc(harnessNames(a.harnesses || availableHarnesses()))}`:`Shared requirement · ${esc(a.question)}`}</small><div>${esc(typeof a.answer==="string"?a.answer:JSON.stringify(a.answer))}</div></div>`;}).join("")}`:"";
+  $("conversation").innerHTML=current?`<div class="conversation-task">${esc(current.prompt)}</div>${current.answers.map(a=>{const fu=a.kind==="follow_up"||a.question==="User specification revision";return`<div class="conversation-answer${fu?" follow-up":""}"><small>${fu?`Follow-up to ${esc(recipientNames(a))}`:`Shared requirement · ${esc(a.question)}`}</small><div>${esc(typeof a.answer==="string"?a.answer:JSON.stringify(a.answer))}</div></div>`;}).join("")}`:"";
   $("spec-badge").textContent=current?`Specification v${current.spec_version} · ${current.frozen?"frozen":"clarifying"}`:"The same starting point for selected harnesses";
   $("export").classList.toggle("hidden",!current);
   $("cancel-all").classList.toggle("hidden",!current || ["complete","incomplete","interrupted"].includes(current.status));
@@ -1003,7 +1086,7 @@ function newComparison() {
 }
 async function openReview(id, tab="summary") {
   reviewRun=current.runs.find(r=>r.id===id);
-  $("review-title").textContent=`${names[reviewRun.harness]} · implementation & evidence`;
+  $("review-title").textContent=`${slotLabel(reviewRun)} · implementation & evidence`;
   $("review-dialog").showModal();
   await reviewTab(tab);
 }
@@ -1049,7 +1132,7 @@ async function reviewTab(tab) {
   $("review-content").innerHTML=`<div class="review-tabs">${["summary","diff","evidence","logs","prompts"].map(t=>`<button data-review-tab="${esc(t)}">${esc(t[0].toUpperCase()+t.slice(1))}</button>`).join("")}</div>${content}`;
   document.querySelectorAll("[data-review-tab]").forEach(el=>el.onclick=()=>reviewTab(el.dataset.reviewTab).catch(e=>toast(e.message)));
   if($("reevaluate-run")) $("reevaluate-run").onclick=async()=>{
-    try{await api(`/comparisons/${current.id}/reevaluate?run_id=${r.id}`,judgeRequest());$("review-dialog").close();toast(`${names[r.harness]}'s saved evidence queued for evaluation.`);await refresh();}catch(e){toast(e.message);}
+    try{await api(`/comparisons/${current.id}/reevaluate?run_id=${r.id}`,judgeRequest());$("review-dialog").close();toast(`${slotLabel(r)}: saved evidence queued for evaluation.`);await refresh();}catch(e){toast(e.message);}
   };
   if($("reverify-run")) $("reverify-run").onclick=async()=>{
     try{await api(`/comparisons/${current.id}/reverify`,judgeRequest());$("review-dialog").close();toast("Fresh checks queued for the saved implementations.");await refresh();}catch(e){toast(e.message);}
@@ -1096,27 +1179,26 @@ $("task-form").onsubmit=async(event)=>{
   taskSubmitting=true;$("submit-task").disabled=true;
   try{
     renderHarnessSelection();
-    if(!harnessSelectionAvailable()) throw Error("Restart the API and idle worker to enable coding harness selection.");
-    const harnesses=selectedHarnesses();
-    if(!harnesses.length) throw Error("Select at least one coding harness.");
+    if(!harnessSelectionAvailable()) throw Error("Restart the API and idle worker to enable comparison slots.");
+    // Snapshot the ON slots (or follow-up recipients) as they are when the request starts.
+    const participant_ids=current?followUpRecipients():null;
+    const participants=current?null:draftSlots().filter(slot=>slot.on).map(slot=>({harness:slot.harness,
+      model_id:slot.model || null,effort:slot.effort || null,configuration_choice:configChoice(slot)}));
+    if(!(participant_ids || participants).length) throw Error("Keep at least one comparison slot ON.");
     const prompt=$("prompt").value.trim();
     if(!prompt) throw Error("Enter a prompt before sending.");
     if(current){
       const reason=followUpBlockedReason();
       if(reason) throw Error(reason);
-      await api(`/comparisons/${current.id}/revisions`,{text:prompt,harnesses});$("prompt").value="";toast(`Follow-up sent to ${harnessNames(harnesses)}.`);await refresh();
+      await api(`/comparisons/${current.id}/revisions`,{text:prompt,participant_ids});$("prompt").value="";toast(`Follow-up sent to ${recipientNames({participant_ids})}.`);await refresh();
     }
     else{
       if(!testCoverageAvailable()) throw Error("Restart the API and idle worker to load the test coverage options.");
       const plan=$("validation-plan").value.trim();
       const repository=$("project-mode").value==="repository"?$("repository").value.trim():null;
       if(repository === "") throw Error("Browse to a project folder or enter its path.");
-      const models=Object.fromEntries(harnesses.map(h=>[h,$("model-"+h).value || null]));
-      const efforts=Object.fromEntries(harnesses.map(h=>[h,$("effort-"+h).value || null]));
       const test_coverage=document.querySelector('[name="test-coverage"]:checked')?.value || "focused";
-      // Collect per-harness configuration choice from the config-choice selectors
-      const configuration_choices=Object.fromEntries(harnesses.map(h=>[h,$("config-choice-"+h)?.value||"default"]));
-      const c=await api("/comparisons",{prompt,repository,harnesses,models,efforts,...judgeRequest(),planning_model:$("planning-model").value||null,test_coverage,validation_plan:plan?JSON.parse(plan):null,configuration_choices});
+      const c=await api("/comparisons",{prompt,repository,participants,...judgeRequest(),planning_model:$("planning-model").value||null,test_coverage,validation_plan:plan?JSON.parse(plan):null});
       $("prompt").value="";await select(c.id);
     }
   }catch(e){toast(e.message);}finally{taskSubmitting=false;renderHarnessSelection();updateTestCoverageAvailability();}

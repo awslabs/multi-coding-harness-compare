@@ -1,5 +1,45 @@
 # Changelog
 
+## v1.3.0 — 2026-11-20
+
+For full details see [docs/releases/v1.3.0.md](docs/releases/v1.3.0.md).
+
+### Added
+
+- **Comparison slots.** A comparison has up to three slots, each a coding harness with a model ID, plus an optional
+  effort and configuration choice. A harness may fill several slots, in any mix with the others. Each slot has an
+  ON/OFF switch in the new-comparison form, follow-ups and clarification answers are routed per slot, and a
+  harness's later slots publish to `<harness>-2/` and `<harness>-3/`.
+- **In-place harness upgrades.** `CLAUDE_HARNESS_VERSION` (the Claude Code version), `CODEX_HARNESS_VERSION` and
+  `KIRO_HARNESS_VERSION` in `deploy.properties` are the only source of the AgentCore runtimes' versions; the deploy
+  derives every package from them (for Claude, the claude-agent-sdk release on PyPI that bundles that Claude Code).
+  Change a version and redeploy; preflight reports an undeployed version change with exit 41.
+  `deploy.properties.example` lists the latest releases on 2026-11-20, commented out.
+- **Faster restarts.** The tests stage is skipped while nothing it depends on has changed since the last passing
+  run, a passing probe is reused for up to four hours while the runtimes are unchanged, and doctor checks the
+  runtimes once.
+
+### Fixed
+
+- `deploy` ignored `*_HARNESS_VERSION` unless `--approve` was passed, and the Claude bundle always installed
+  claude-agent-sdk 0.2.152. Explicit versions now deploy without a token.
+- Kiro 3.x: the app starts Kiro 2.36 and later with `--agent-engine v2`, so Kiro 3.x no longer times out waiting for
+  a notification only its V2 engine sends.
+- Five naming tests no longer call AWS and wait out retries when the network is blocked.
+- Comparison archives no longer include check environments, wheel downloads and pip caches, which every check
+  rebuilds. In a test install, a comparison's archives went from 4.0 GiB to about 131 MiB, so follow-ups on archived
+  comparisons, which download the whole archive, start much sooner.
+
+### Upgrading
+
+- Stop the services, pull, and run `./bootstrap.sh --start`, which restarts the API and the worker that slots need.
+- No AgentCore redeploy is needed: the default versions in `deploy.properties.example` are the ones 1.2.1 deployed.
+- Archives written before 1.3.0 keep their size until the comparison's next operation archives it again.
+  `CLAUDE_HARNESS_VERSION` now means the Claude Code version, and a `*_HARNESS_VERSION` already set in
+  `deploy.properties` is installed by the next `--deploy`.
+- The setup runbook adds a human review of `deploy.properties` before any deploy (Step 3), and prefers that the human
+  runs `./bootstrap.sh --deploy --start` themselves.
+
 ## v1.2.1 — 2026-11-13
 
 For full details see [docs/releases/v1.2.1.md](docs/releases/v1.2.1.md).

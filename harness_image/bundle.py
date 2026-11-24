@@ -71,11 +71,15 @@ def _run(cmd: list, timeout: int = 600, capture: bool = True) -> tuple[int, str,
     return r.returncode, r.stdout if capture else "", r.stderr if capture else ""
 
 
-def _vendor_python_deps(target: Path, harness: str, uv: str) -> None:
-    """Install aarch64-manylinux2014 binary wheels for the target dir."""
-    pkgs = [f"boto3=={_v.BOTO3_VERSION}", f"mcp=={_v.MCP_VERSION}"]
+def _vendor_python_deps(target: Path, harness: str, uv: str, package: str = "") -> None:
+    """Install aarch64-manylinux2014 binary wheels for the target dir.
+
+    boto3 and mcp at the versions requirements.lock pins; for Claude also *package*,
+    the claude-agent-sdk release that bundles the configured Claude Code.
+    """
+    pkgs = [f"boto3=={_v.python_dep_version('boto3')}", f"mcp=={_v.python_dep_version('mcp')}"]
     if harness == "claude":
-        pkgs.append(_v.CLAUDE_SDK_REQ)
+        pkgs.append(package)
     cmd = [uv, "pip", "install",
            "--python-platform", "aarch64-manylinux2014",
            "--python-version", "3.12",
@@ -93,14 +97,12 @@ def _vendor_python_deps(target: Path, harness: str, uv: str) -> None:
         pyc.unlink(missing_ok=True)
 
 
-def _vendor_codex(tools_bin: Path, version: str | None = None) -> None:
-    """npm pack the linux-arm64 Codex package and keep the aarch64 vendor tree."""
+def _vendor_codex(tools_bin: Path, package: str) -> None:
+    """npm pack *package* (e.g. @openai/codex@0.154.0-linux-arm64) and keep the aarch64 vendor tree."""
     npm = shutil.which("npm")
     if not npm:
         raise RuntimeError(
             "npm not found; install Node.js on the provisioning host to vendor Codex")
-    ver = version or _v.CODEX_VERSION
-    package = f"@openai/codex@{ver}-linux-arm64"
     tools_bin.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as tmp:
         code, out, err = _run(
@@ -134,7 +136,7 @@ def _vendor_codex(tools_bin: Path, version: str | None = None) -> None:
     log.info("codex vendor tree extracted to %s", tools_bin)
 
 
-def _extract_kiro(tools_bin: Path, version: str | None = None,
+def _extract_kiro(tools_bin: Path, version: str,
                   url_template: str | None = None,
                   expected_integrity: str | None = None) -> None:
     """Download the Kiro CDN zip and extract only kirocli/bin/kiro-cli* entries.
@@ -144,10 +146,9 @@ def _extract_kiro(tools_bin: Path, version: str | None = None,
     """
     from .sources import verify_integrity as _verify_integrity
     tools_bin.mkdir(parents=True, exist_ok=True)
-    ver = version or _v.KIRO_VERSION
     tpl = url_template or _v.KIRO_CDN_URL_TEMPLATE
-    cdn_url = tpl.format(version=ver, arch=_v.KIRO_CDN_ARCH)
-    log.info("downloading kiro %s from CDN (~596 MB) ...", ver)
+    cdn_url = tpl.format(version=version, arch=_v.KIRO_CDN_ARCH)
+    log.info("downloading kiro %s from CDN (~596 MB) ...", version)
     with tempfile.NamedTemporaryFile(suffix=".zip", delete=False) as tmp_f:
         tmp_path = Path(tmp_f.name)
     try:
@@ -210,7 +211,8 @@ def build_bundle(
     harness: str,
     tmp_dir: Path,
     *,
-    version: str | None = None,
+    version: str,
+    package: str = "",
     kiro_url_template: str | None = None,
     config_snapshot_dir: Path | None = None,
     uv: str | None = None,
@@ -222,7 +224,9 @@ def build_bundle(
     when the tools tree was too large to inline and should be staged to S3.
     staged_tools_info = {"harness": h, "version": v, "src": Path, "key_suffix": str}
 
-    version overrides the pinned default for the harness.
+    version and package come from sources.resolve() (the plan): the harness version and
+    what the bundle installs for it — claude-agent-sdk==X for Claude,
+    @openai/codex@V-linux-arm64 for Codex; Kiro downloads its CDN zip for version.
     kiro_url_template overrides the Kiro CDN URL template.
     config_snapshot_dir: when set, its contents are copied into
     harness-config/<harness>/ inside the bundle (workstation-config baking).
@@ -238,7 +242,7 @@ def build_bundle(
     (bundle_dir / "main.py").write_text(_MAIN_PY)
 
     log.info("[%s] vendoring Python deps ...", harness)
-    _vendor_python_deps(bundle_dir, harness, _uv)
+    _vendor_python_deps(bundle_dir, harness, _uv, package)
 
     # Harness tool payload
     tools_dir = bundle_dir / "tools" / harness
@@ -247,17 +251,12 @@ def build_bundle(
 
     if harness == "codex":
         log.info("[%s] vendoring Codex aarch64 tree ...", harness)
-        _vendor_codex(tools_dir, version)
-        effective_version = version or _v.CODEX_VERSION
+        _vendor_codex(tools_dir, package)
     elif harness == "kiro":
-        ver = version or _v.KIRO_VERSION
-        log.info("[%s] fetching kiro %s ...", harness, ver)
-        _extract_kiro(tools_dir, ver, kiro_url_template,
+        log.info("[%s] fetching kiro %s ...", harness, version)
+        _extract_kiro(tools_dir, version, kiro_url_template,
                       expected_integrity=expected_integrity)
-        effective_version = ver
-    else:
-        # claude: wheel ships the binary at claude_agent_sdk/_bundled/claude; nothing extra
-        effective_version = version or _v.CLAUDE_SDK_VERSION
+    # claude: the wheel ships the binary at claude_agent_sdk/_bundled/claude; nothing extra
 
     # Workstation-config baking
     if config_snapshot_dir and config_snapshot_dir.is_dir():
@@ -277,7 +276,7 @@ def build_bundle(
         log.info(
             "[%s] tools tree exceeds limits; staging to S3 (zipped=%d MB, unzipped=%d MB)",
             harness, zipped // 1024 // 1024, unzipped // 1024 // 1024)
-        staged_tar = tmp_dir / f"{harness}-{effective_version}.tar.gz"
+        staged_tar = tmp_dir / f"{harness}-{version}.tar.gz"
         with tarfile.open(str(staged_tar), "w:gz") as tf:
             for item in sorted(tools_dir.rglob("*")):
                 if item.is_file():
@@ -286,9 +285,9 @@ def build_bundle(
         (bundle_dir / "tools" / harness).mkdir(parents=True, exist_ok=True)
         staged_info = {
             "harness": harness,
-            "version": effective_version,
+            "version": version,
             "src": staged_tar,
-            "key_suffix": f"tools/{harness}-{effective_version}.tar.gz",
+            "key_suffix": f"tools/{harness}-{version}.tar.gz",
         }
         unzipped, zipped = _dir_sizes(bundle_dir)
         log.info("[%s] bundle after staging: %d MB unzipped, %d MB zipped",

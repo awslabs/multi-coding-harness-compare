@@ -9,10 +9,16 @@ import tempfile
 from contextlib import contextmanager
 from pathlib import Path
 
+from .participants import MAX_SLOTS, output_folder
 from .store import HARNESS_NAMES, now, uid
 
 OUTPUT_MARKER = ".mchc-output.json"
 PROJECT_METADATA = ".mchc"
+
+
+def _folders(harness: str) -> list[str]:
+    """A harness's first slot saves to <harness>/, its later slots to <harness>-2/ and <harness>-3/."""
+    return [harness] + [f"{harness}-{slot}" for slot in range(2, MAX_SLOTS + 1)]
 
 
 def output_marker(directory: Path) -> dict | None:
@@ -22,7 +28,10 @@ def output_marker(directory: Path) -> dict | None:
             return None
         data = json.loads(path.read_text())
         if (isinstance(data, dict) and data.get("owner") == "Multi Coding-Harness Compare"
-                and data.get("version") == 1 and data.get("harness") in HARNESS_NAMES):
+                and data.get("version") == 1 and data.get("harness") in HARNESS_NAMES
+                # Markers written before comparison slots name no folder. As on main, a
+                # marked folder stays recognised after the user renames or copies it.
+                and ("folder" not in data or data["folder"] in _folders(data["harness"]))):
             return data
     except (OSError, ValueError):
         pass
@@ -54,8 +63,9 @@ def _existing(destination: Path) -> dict | None:
     return marker
 
 
-def _record(comparison: dict, run: dict, **fields):
+def _record(comparison: dict, run: dict, folder: str, **fields):
     return {"owner": "Multi Coding-Harness Compare", "version": 1, "harness": run["harness"],
+            "folder": folder, "slot": run.get("slot"),
             "comparison_id": comparison["id"], "comparison_created_at": comparison["created_at"],
             "run_id": run["id"], "spec_version": run["spec_version"], **fields}
 
@@ -69,7 +79,7 @@ def _replace(project: Path, metadata: Path, record: dict, snapshot: Path | None 
     # Import lazily: baseline copying also uses output_marker to omit deliverables.
     from .isolation import copy_tree, make_writable, tree_hash
 
-    destination = project / record["harness"]
+    destination = project / record["folder"]
     staging = Path(tempfile.mkdtemp(prefix="staging-", dir=metadata))
     archived = None
     try:
@@ -80,7 +90,7 @@ def _replace(project: Path, metadata: Path, record: dict, snapshot: Path | None 
             make_writable(staging)
         (staging / OUTPUT_MARKER).write_text(json.dumps(record, indent=2) + "\n")
         if destination.exists():
-            history = _directory(_directory(metadata / "history") / record["harness"])
+            history = _directory(_directory(metadata / "history") / record["folder"])
             archived = history / uid()
             destination.rename(archived)
         try:
@@ -96,27 +106,30 @@ def _replace(project: Path, metadata: Path, record: dict, snapshot: Path | None 
 
 
 def prepare_outputs(project: Path, comparison: dict, runs: list[dict]) -> dict:
-    """Reserve selected harness folders, preserving earlier writable copies."""
+    """Reserve each selected slot's folder, preserving earlier writable copies."""
     project = project.resolve(strict=True)
+    folders = {run["id"]: output_folder(runs, run) for run in runs}
     with _project_lock(project) as metadata:
         # Validate the complete cohort before moving any existing output.
         for run in runs:
-            existing = _existing(project / run["harness"])
-            if existing and _rank(existing) > _rank(_record(comparison, run)):
+            existing = _existing(project / folders[run["id"]])
+            if existing and _rank(existing) > _rank(_record(comparison, run, folders[run["id"]])):
                 raise ValueError("A newer task already owns this project's output folders")
         return {run["id"]: _replace(project, metadata,
-                                   _record(comparison, run, status="pending"))
+                                   _record(comparison, run, folders[run["id"]], status="pending"))
                 for run in runs}
 
 
 def publish_output(project: Path, comparison: dict, run: dict) -> dict:
     """Publish a complete copy; failed exports never mutate the candidate snapshot."""
     artifacts = run["artifacts"]
-    record = _record(comparison, run, status="published", published_at=now(),
+    # The folder reserved for this run; runs reserved before comparison slots used the harness name.
+    folder = (run.get("project_output") or {}).get("folder", run["harness"])
+    record = _record(comparison, run, folder, status="published", published_at=now(),
                      snapshot=artifacts["snapshot"], sha256=artifacts["sha256"],
                      partial=bool(artifacts.get("partial")))
     project = project.resolve(strict=True)
-    destination = project / run["harness"]
+    destination = project / folder
     with _project_lock(project) as metadata:
         existing = _existing(destination)
         if existing and _rank(existing) > _rank(record):

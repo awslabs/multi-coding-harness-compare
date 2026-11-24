@@ -1,9 +1,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
-// UI tests: per-harness configuration choice selectors.
-// Verifies: (a) selectors render with correct options, (b) configuration_choices
-// is included in the submission payload, (c) /api/harness-configuration populates
-// the descriptor text.
+// UI tests: per-slot configuration choice selectors.
+// Verifies: (a) selectors render with correct options, (b) each slot's
+// configuration_choice is included in the submitted participants, (c)
+// /api/harness-configuration populates the descriptor text.
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const vm = require("node:vm");
@@ -98,69 +98,65 @@ function test(name, fn) {
   catch(e) { console.error("  FAIL", name, "-", e.message); failed++; }
 }
 
-// Ensure model-selectors and associated nodes exist
-document.getElementById("model-selectors");
-for (const h of ["claude", "codex", "kiro"]) {
-  document.getElementById("model-" + h);
-  document.getElementById("effort-" + h);
-  document.getElementById("config-choice-" + h);
-  document.getElementById("config-choice-desc-" + h);
-  document.getElementById("model-help-" + h);
-}
+// The default draft has three slots: s1 Claude Code, s2 Codex, s3 Kiro.
+const slotKeys = ["s1", "s2", "s3"];
 
-// (a) After renderModels(), config-choice selectors exist in the DOM (via innerHTML)
-test("renderModels injects config-choice selectors", () => {
+// (a) The slot composer renders one configuration selector per slot
+test("renderModels injects a config-choice selector for each slot", () => {
   vm.runInContext("renderModels();", context);
-  const html = document.getElementById("model-selectors").innerHTML || "";
-  assert.ok(html.includes("config-choice-claude"),
-    "model-selectors innerHTML must contain config-choice-claude select");
-  assert.ok(html.includes("config-choice-codex"),
-    "model-selectors innerHTML must contain config-choice-codex select");
-  assert.ok(html.includes("config-choice-kiro"),
-    "model-selectors innerHTML must contain config-choice-kiro select");
+  const html = document.getElementById("harness-toggles").innerHTML || "";
+  for (const key of slotKeys) {
+    assert.ok(html.includes(`id="slot-config-${key}"`),
+      `the slot composer must contain the slot-config-${key} select`);
+  }
 });
 
 // (b) Each config-choice select must have the three required options
 test("config-choice selectors have default/overrides/none options", () => {
   vm.runInContext("renderModels();", context);
-  const html = document.getElementById("model-selectors").innerHTML || "";
+  const html = document.getElementById("harness-toggles").innerHTML || "";
   for (const opt of ["default", "overrides", "none"]) {
     assert.ok(html.includes(`value="${opt}"`),
       `config-choice select must include option value="${opt}"`);
   }
 });
 
-// (c) configuration_choices included in submission payload
-test("submission payload includes configuration_choices", () => {
-  // Simulate config-choice selectors being present with 'default' value
-  for (const h of ["claude", "codex", "kiro"]) {
-    const el = document.getElementById("config-choice-" + h);
-    el.value = "default";
-  }
-  const submittedBodies = [];
-  // Inject a capturing api stub
+// (c) Each slot's configuration choice is included in the submitted participants
+test("submission payload includes each slot's configuration_choice", () => {
   vm.runInContext(`
-    const _origApi = api;
     function api(path, body) {
       if(path === '/comparisons') { __lastBody = body; }
       return Promise.resolve({id:'cmp-1', runs:[]});
     }
+    select = async () => {};
+    system = {participant_selection:{supported:true,worker_ready:true},
+      test_coverage:{supported:true,worker_ready:true}, artifact_readiness:{enabled:false}};
+    harnessConfigPlan = {
+      claude: { mode: 'harness configuration directory', sources: [{type:'defaults'},{type:'s3_prefix'}] },
+      codex: { mode: 'harness configuration directory', sources: [{type:'defaults'},{type:'s3_prefix'}] },
+      kiro: { mode: 'empty private HOME', sources: [] }
+    };
+    __lastBody = null;
+    renderHarnessSelection();
   `, context);
-  vm.runInContext("__lastBody = null;", context);
-  // Simulate the submission logic (collect configuration_choices)
-  vm.runInContext(`
-    const _cc = Object.fromEntries(Object.keys(names).map(h=>[h,$("config-choice-"+h)?.value||"default"]));
-    __lastBody = {configuration_choices: _cc};
-  `, context);
+  // The user chooses "none" for the Codex slot; the other slots keep their default.
+  const codex = document.getElementById("slot-config-s2");
+  codex.value = "none";
+  codex.onchange();
+  document.getElementById("prompt").value = "Build a CLI";
+  document.getElementById("task-form").onsubmit({ preventDefault() {} });
   const lastBody = vm.runInContext("__lastBody", context);
-  assert.ok(lastBody && lastBody.configuration_choices,
-    "submission payload must include configuration_choices");
-  assert.equal(lastBody.configuration_choices.claude, "default",
+  assert.ok(lastBody && lastBody.participants,
+    "submission payload must include participants");
+  const choices = Object.fromEntries(lastBody.participants.map(p => [p.harness, p.configuration_choice]));
+  assert.equal(choices.claude, "default",
     "claude configuration_choice must be 'default'");
-  assert.ok("codex" in lastBody.configuration_choices,
-    "codex must appear in configuration_choices");
-  assert.ok("kiro" in lastBody.configuration_choices,
-    "kiro must appear in configuration_choices");
+  assert.equal(choices.codex, "none",
+    "codex must carry the configuration chosen in its slot");
+  assert.equal(choices.kiro, "default",
+    "kiro must appear with its configuration_choice");
+  assert.equal("configuration_choices" in lastBody, false,
+    "the harness-keyed map is not sent with participants");
 });
 
 // (d) loadHarnessConfig function is defined
@@ -189,12 +185,12 @@ test("renderConfigChoices preselects effective_default_choice", () => {
     };
     renderConfigChoices();
   `, context);
-  const claudeSel = document.getElementById("config-choice-claude");
+  const claudeSel = document.getElementById("slot-config-s1");
   assert.equal(claudeSel.value, "overrides",
-    "config-choice-claude must be preselected to 'overrides' from effective_default_choice");
-  const codexSel = document.getElementById("config-choice-codex");
+    "the Claude Code slot must be preselected to 'overrides' from effective_default_choice");
+  const codexSel = document.getElementById("slot-config-s2");
   assert.equal(codexSel.value, "default",
-    "config-choice-codex must be preselected to 'default' from effective_default_choice");
+    "the Codex slot must be preselected to 'default' from effective_default_choice");
 });
 
 // (g) renderConfigChoices descriptor includes reads_workstation_folder
@@ -210,10 +206,10 @@ test("renderConfigChoices descriptor mentions workstation folder status", () => 
     };
     renderConfigChoices();
   `, context);
-  const claudeDesc = document.getElementById("config-choice-desc-claude");
+  const claudeDesc = document.getElementById("slot-config-desc-s1");
   assert.ok(claudeDesc.textContent.includes("not read"),
     "claude descriptor must say workstation folder is NOT read (overrides)");
-  const codexDesc = document.getElementById("config-choice-desc-codex");
+  const codexDesc = document.getElementById("slot-config-desc-s2");
   assert.ok(codexDesc.textContent.includes("read") && !codexDesc.textContent.includes("not read"),
     "codex descriptor must say workstation folder is read (default)");
 });

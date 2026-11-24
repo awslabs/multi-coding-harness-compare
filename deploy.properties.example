@@ -306,22 +306,35 @@ PLANNING_MODEL = us.anthropic.claude-opus-5
 
 # ── Image build sources and versions (all need agentcore-deploy) ──────────────────────────
 # How agentcore-deploy selects and builds each harness version for the AgentCore bundle.
-#   pinned    = use the version pinned in harness_image/versions.py (default; reproducible)
-#   installed = detect the version on this workstation and build that for arm64
-#   latest    = resolve the latest published version from the registry
+#   pinned    = the version set below (default; reproducible)
+#   installed = the version installed on this workstation, built for arm64
+#   latest    = the latest published version from the registry
+# installed and latest apply only when that harness's version line below is commented out;
+# both need an approved plan (deploy/agentcore-deploy.sh plan, then --approve TOKEN).
 # pinned | installed | latest: how the Claude Code version for the AgentCore bundle is selected.
 # CLAUDE_HARNESS_SOURCE = pinned
 # pinned | installed | latest: how the Codex version for the AgentCore bundle is selected.
 # CODEX_HARNESS_SOURCE  = pinned
 # pinned | installed | latest: how the Kiro version for the AgentCore bundle is selected.
 # KIRO_HARNESS_SOURCE   = pinned
-# Explicit version override — takes precedence over the source strategy's resolution.
-# Explicit Claude Code version for the AgentCore bundle, overriding the source strategy.
-# CLAUDE_HARNESS_VERSION = 0.2.152
-# Explicit Codex version for the AgentCore bundle, overriding the source strategy.
-# CODEX_HARNESS_VERSION  = 0.154.0
-# Explicit Kiro version for the AgentCore bundle, overriding the source strategy.
-# KIRO_HARNESS_VERSION   = 2.21.3
+# Harness versions for the AgentCore runtimes; everything a bundle installs is derived from
+# them. To upgrade a harness in place, change its version and run ./bootstrap.sh --deploy
+# (until then preflight reports the change with exit 41).
+# Claude Code version (not the claude-agent-sdk version): the deploy installs the
+# claude-agent-sdk release that bundles this Claude Code.
+CLAUDE_HARNESS_VERSION = 2.1.259
+# Latest on 2026-11-20, bundled by claude-agent-sdk 0.2.186; to use it, comment out the line above
+# and uncomment this one.
+# CLAUDE_HARNESS_VERSION = 2.1.329
+# Codex CLI version: the deploy installs @openai/codex@<version>-linux-arm64.
+CODEX_HARNESS_VERSION = 0.154.0
+# Latest stable on 2026-11-20; to use it, comment out the line above and uncomment this one.
+# CODEX_HARNESS_VERSION = 0.171.0
+# Kiro CLI version: the deploy downloads that version's Kiro CLI zip.
+KIRO_HARNESS_VERSION = 2.21.3
+# Latest on 2026-11-20 (the app runs Kiro 3.x on its V2 ACP engine); to use it, comment out the
+# line above and uncomment this one.
+# KIRO_HARNESS_VERSION = 3.5.0
 # When true, agentcore-deploy bakes a non-secret snapshot of this workstation's harness
 # configuration into the bundle as fallback defaults for the in-VM bootstrap.
 # false (default) | true: when true, bakes this workstation's non-secret harness config snapshot into the bundle.

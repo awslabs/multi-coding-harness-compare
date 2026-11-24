@@ -9,7 +9,7 @@ deploy.properties through its own minimal stdlib-only parser (harness_image.prop
 Sub-modules
 -----------
 props       Minimal deploy.properties parser (stdlib only, importable by arena).
-versions    Pinned version constants for claude-agent-sdk, Codex and Kiro.
+versions    Helpers for reading harness CLI versions from deploy.properties.
 sources     Version-source resolution (pinned / installed / latest).
 bundle      Deployment-package (zip) builder.
 iam         IAM trust and inline policy document builders.
@@ -22,13 +22,10 @@ arena/agentcore_provision.py delegates to deploy.deploy() / deploy.DeployConfig
 so existing `multi-coding-harness-compare agentcore-deploy` invocations continue
 to work unchanged.
 """
-from .versions import HARNESSES, CLAUDE_SDK_VERSION, CODEX_VERSION, KIRO_VERSION
+from .versions import HARNESSES
 from .deploy import DeployConfig
 
 __all__ = [
     "HARNESSES",
-    "CLAUDE_SDK_VERSION",
-    "CODEX_VERSION",
-    "KIRO_VERSION",
     "DeployConfig",
 ]

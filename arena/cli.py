@@ -76,10 +76,12 @@ def configuration_drift(config, properties: dict) -> list[str]:
 
     They are written by agentcore-deploy for one account, region, name prefix and
     transfer prefix; after a port or a changed property they point at resources this
-    configuration would neither create nor find.
+    configuration would neither create nor find. A changed harness version means the
+    runtime needs a redeploy to run it.
     """
     if config.runtime != "agentcore":
         return []
+    from harness_image.versions import harness_version
     path = config.root / "agentcore-runtimes.json"
     try:
         records = json.loads(path.read_text()) if path.is_file() else {}
@@ -108,6 +110,13 @@ def configuration_drift(config, properties: dict) -> list[str]:
         if bundle.startswith("s3://") and cfg.transfer_s3_uri and not bundle.startswith(cfg.transfer_s3_uri):
             issues.append(f"{harness}: cached bundle {bundle} is outside AGENTCORE_TRANSFER_S3_URI "
                           f"{cfg.transfer_s3_uri}; {fix}")
+        # A changed <HARNESS>_HARNESS_VERSION is an in-place upgrade: the runtime keeps the
+        # version it was deployed with until agentcore-deploy rebuilds it. Records written
+        # before deploys recorded the version have no harness_version and are not compared.
+        deployed, configured = record.get("harness_version"), harness_version(properties, harness)
+        if deployed and configured and deployed != configured:
+            issues.append(f"{harness}: the runtime runs {deployed}, {harness.upper()}_HARNESS_VERSION "
+                          f"is {configured}; run agentcore-deploy to upgrade it in place")
     return issues
 
 
@@ -208,6 +217,11 @@ async def doctor():
               # Environment-literal fields: config.toml values that belong in deploy.properties.
               "environment_literals": environment_literal_fields(configuration),
               "harnesses": {}}
+    # One runtime check covers every harness (for AgentCore it reads all three runtimes).
+    try:
+        runtime, blocked = await execution_runtime(config).check(), None
+    except Exception as exc:
+        runtime, blocked = None, str(exc)
     for name, cfg in config.harnesses.items():
         executable = "kiro-cli" if name == "kiro" else name
         entry = {"host_executable": cfg.cli_path or shutil.which(executable),
@@ -218,10 +232,10 @@ async def doctor():
         if entry["host_executable"]:
             _, out, _ = await command(entry["host_executable"], "--version")
             entry["host_version"] = out.strip()
-        try:
-            entry["runtime"] = await execution_runtime(config).check()
-        except Exception as exc:
-            entry["blocked"] = str(exc)
+        if blocked is None:
+            entry["runtime"] = runtime
+        else:
+            entry["blocked"] = blocked
         # Configuration plan per harness: shows files, skills, MCP, withheld secrets.
         try:
             entry["configuration_plan"] = configuration_plan(config, name)
@@ -317,6 +331,9 @@ def main():
         help="Check the configured microVM paths are writable in each deployed runtime; run after every deploy")
     agentcore_probe.add_argument("--harness", action="append", dest="harnesses",
         metavar="HARNESS", help="Limit to this harness; repeatable (default: all)")
+    agentcore_probe.add_argument("--reuse-seconds", type=int, default=0, metavar="N",
+        help="Reuse a passing probe up to N seconds old while agentcore-runtimes.json and the "
+             "AgentCore settings are unchanged (default 0: always probe)")
     sub.add_parser("demo")
     sub.add_parser("archive-artifacts", help="Archive existing artifacts while the worker is stopped")
     archive = sub.add_parser("archive", help="Retry failed S3 storage without rerunning coding or evaluation")
@@ -405,7 +422,7 @@ def main():
         print(json.dumps(result, indent=2))
     elif args.command == "agentcore-probe":
         from .agentcore_sandbox import AgentCore
-        result = asyncio.run(AgentCore(config).probe(args.harnesses))
+        result = asyncio.run(AgentCore(config).probe(args.harnesses, reuse_seconds=args.reuse_seconds))
         print(json.dumps(result, indent=2))
         if not result.get("ok"):
             raise SystemExit(1)

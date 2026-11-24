@@ -36,7 +36,7 @@
       <p class="access-note">Each browser connects separately. Your running tasks and saved work continue while you reconnect.</p>
     </section>
     <div id="workspace-content" class="hidden">
-    <section class="heading"><div><div class="eyebrow">ONE TASK. YOUR CHOICE OF CODING HARNESSES.</div><h1>Build in parallel. <span>Compare with evidence.</span></h1><p>Choose Claude Code, Codex, or Kiro to work independently from the same starting point.</p></div><button id="export" class="secondary hidden">↓ Export report</button></section>
+    <section class="heading"><div><div class="eyebrow">ONE TASK. YOUR CHOICE OF CODING HARNESSES.</div><h1>Build in parallel. <span>Compare with evidence.</span></h1><p>Choose up to three slots, each Claude Code, Codex or Kiro with its own model, to work independently from the same starting point.</p></div><button id="export" class="secondary hidden">↓ Export report</button></section>
     <section id="system-warning" class="notice hidden"></section>
     <section class="task-card" id="task-card">
       <div class="section-heading"><span class="step">01</span><h2>Shared task</h2><span id="spec-badge" class="subtle">The same starting point for selected harnesses</span><button class="text-button hidden" id="cancel-all">Cancel comparison</button></div>
@@ -45,13 +45,14 @@
         <div id="follow-up-banner" class="hidden"></div>
         <textarea id="prompt" placeholder="Describe what you want to build or fix…" rows="3" required></textarea>
         <fieldset id="harness-selection" class="harness-selection">
-          <legend>Coding harnesses</legend>
-          <p id="harness-selection-help">Only harnesses switched ON receive this prompt and start coding.</p>
+          <legend>Comparison slots</legend>
+          <p id="harness-selection-help">Only slots switched ON receive this prompt and start coding.</p>
           <div id="harness-toggles" class="harness-toggles"></div>
-          <p id="harness-selection-status" role="status" aria-live="polite">Keep at least one coding harness ON.</p>
+          <div id="slot-actions" class="slot-actions"><button id="add-slot" type="button" class="secondary" aria-describedby="slot-limit">＋ Add slot</button><span id="slot-limit" class="slot-limit hidden">Maximum 3 comparison slots.</span></div>
+          <p id="harness-selection-status" role="status" aria-live="polite">Keep at least one comparison slot ON.</p>
           <p id="harness-selection-availability" class="notice hidden" role="status"></p>
         </fieldset>
-        <div id="model-options" class="model-options"><div class="model-heading"><span>Models and effort for this task</span><button id="refresh-models" type="button" class="text-button">Refresh models ↻</button></div><div id="model-selectors" class="model-selectors"></div><p id="model-status" class="subtle" role="status">Loading supported models…</p></div>
+        <div id="model-options" class="model-options"><div class="model-heading"><span>Models and effort for this task</span><button id="refresh-models" type="button" class="text-button">Refresh models ↻</button></div><p id="model-status" class="subtle" role="status">Loading supported models…</p></div>
         <div id="new-judge-slot"></div>
         <fieldset id="test-coverage-options" class="test-coverage-options">
           <legend>Test coverage</legend>
@@ -77,13 +78,13 @@
         <p id="judge-model-status" role="status">Loading US inference profiles…</p>
         <p id="judge-scores-source"></p>
       </div></div>
-      <div class="table-scroll"><table><thead><tr><th>Harness / model</th><th>Task</th><th>Status</th><th>Accuracy</th><th>Relevance</th><th>Tests</th><th>Overall</th><th>Test outcomes</th><th>Verification gaps</th><th>Total tokens</th><th>Usage</th><th>Active</th><th>User wait</th><th>Evaluation</th><th>Total elapsed</th></tr></thead><tbody id="comparison-table"></tbody></table></div><div id="harness-recommendation" class="harness-recommendation" aria-live="polite"></div><div id="artifact-storage" class="notice hidden" aria-live="polite"></div></section>
+      <div class="table-scroll"><table><thead><tr><th>Slot / harness / model</th><th>Task</th><th>Status</th><th>Accuracy</th><th>Relevance</th><th>Tests</th><th>Overall</th><th>Test outcomes</th><th>Verification gaps</th><th>Total tokens</th><th>Usage</th><th>Active</th><th>User wait</th><th>Evaluation</th><th>Total elapsed</th></tr></thead><tbody id="comparison-table"></tbody></table></div><div id="harness-recommendation" class="harness-recommendation" aria-live="polite"></div><div id="artifact-storage" class="notice hidden" aria-live="polite"></div></section>
     <footer><span class="tiny-logo">M↗</span>multi-coding-harness-compare · Native harnesses. Independent verification.<span>Tokens and duration never compensate for incorrect code.</span></footer>
     </div>
   </main>
   <dialog id="review-dialog"><div class="dialog-head"><h2 id="review-title">Implementation</h2><button class="close-dialog" aria-label="Close">×</button></div><div id="review-content"></div></dialog>
   <dialog id="settings-dialog"><div class="dialog-head"><h2>Runtime configuration</h2><button class="close-dialog" aria-label="Close">×</button></div><p>Select the judge under Independent comparison; no restart is needed. Coding and judge model selections are saved with each comparison. Environment values (credentials, AWS region, default models) live in <code>deploy.properties</code>. Behaviour settings (limits, project roots, credential templates) live in <code>config.toml</code> and require a restart after editing.</p><pre id="settings-content"></pre></dialog>
-  <dialog id="folder-dialog" aria-labelledby="folder-title"><div class="dialog-head"><h2 id="folder-title">Choose project folder</h2><button class="close-dialog" aria-label="Close folder picker">×</button></div><label class="folder-root-label" for="folder-root">Project location</label><select id="folder-root"></select><div class="folder-location"><button type="button" id="folder-up" class="secondary" aria-label="Parent folder">↑ Up</button><code id="folder-path"></code></div><p id="folder-error" class="notice hidden" role="alert"></p><div id="folder-list" aria-label="Project folders"></div><p class="subtle">Generated code is saved under <code>claude/</code>, <code>codex/</code>, and <code>kiro/</code> in your selected project. Project locations are configured in <code>repository_roots</code> in <code>config.toml</code>.</p><div class="folder-actions"><button type="button" class="secondary close-dialog">Cancel</button><button type="button" id="select-folder" class="primary" disabled>Select this folder</button></div></dialog>
+  <dialog id="folder-dialog" aria-labelledby="folder-title"><div class="dialog-head"><h2 id="folder-title">Choose project folder</h2><button class="close-dialog" aria-label="Close folder picker">×</button></div><label class="folder-root-label" for="folder-root">Project location</label><select id="folder-root"></select><div class="folder-location"><button type="button" id="folder-up" class="secondary" aria-label="Parent folder">↑ Up</button><code id="folder-path"></code></div><p id="folder-error" class="notice hidden" role="alert"></p><div id="folder-list" aria-label="Project folders"></div><p class="subtle">Generated code is saved under <code>claude/</code>, <code>codex/</code>, and <code>kiro/</code> in your selected project; a harness in a second or third slot uses <code>codex-2/</code>, <code>codex-3/</code> and so on. Project locations are configured in <code>repository_roots</code> in <code>config.toml</code>.</p><div class="folder-actions"><button type="button" class="secondary close-dialog">Cancel</button><button type="button" id="select-folder" class="primary" disabled>Select this folder</button></div></dialog>
   <dialog id="attempt-dialog"><div class="dialog-head"><h2>Attempt record</h2><button class="close-dialog" aria-label="Close">×</button></div><div id="attempt-record-content"></div></dialog>
   <div id="toast" role="status" class="hidden"></div>
 </body>

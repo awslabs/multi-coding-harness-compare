@@ -4,12 +4,13 @@
 
 Three strategies are supported per harness via H_HARNESS_SOURCE:
 
-  pinned    Use the versions in harness_image/versions.py (the default).
+  pinned    Use the version set in deploy.properties (or the default from
+            deploy.properties.example when the key is absent).  The default
+            source; reproducible across machines.
 
-  installed Detect the version currently installed on this workstation
-            by running the CLI with --version (or equivalent), then fetch
-            the matching linux-arm64 artefact from the trusted registry.
-            Falls back to the pinned version if the CLI is not found.
+  installed Detect the CLI version currently installed on this workstation
+            by running it with --version (or equivalent), then fetch the
+            matching linux-arm64 artefact from the trusted registry.
 
   latest    Resolve the latest published version from the trusted registry
             (npm dist-tags for Codex, PyPI JSON for claude-agent-sdk, the
@@ -19,14 +20,23 @@ Three strategies are supported per harness via H_HARNESS_SOURCE:
 
 Approved plans are persisted to DATA_DIR/harness-versions.lock.json.
 Each locked entry stores: version, uri, sha256 (or sha512 for npm).
+
+Claude Code version mapping
+---------------------------
+CLAUDE_HARNESS_VERSION is the Claude Code CLI version (e.g. "2.1.259"),
+not the claude-agent-sdk version.  The claude-agent-sdk PyPI package
+bundles the CLI binary; this module discovers which SDK release ships the
+requested CLI version and records it as ResolvedVersion.package.
 """
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import re
 import subprocess
+import tarfile
 import urllib.request
 from pathlib import Path
 from typing import NamedTuple
@@ -48,13 +58,17 @@ _DEFAULT_TRUSTED_HOSTS = frozenset([
 
 _HTTPS_RE = re.compile(r"^https://")
 
+# A final release: digits only, no a/b/rc suffix.
+_NUMERIC_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
+
 
 class ResolvedVersion(NamedTuple):
     harness: str
-    version: str
-    uri: str       # exact download URI
+    version: str    # CLI version (Claude Code / Codex / Kiro)
+    uri: str        # exact download URI
     integrity: str  # sha256:HEX or sha512:HEX (npm dist.integrity)
-    source: str    # "pinned" | "installed" | "latest"
+    source: str     # "pinned" | "installed" | "latest"
+    package: str = ""  # what the bundle installs; e.g. "claude-agent-sdk==0.2.152"
 
 
 # ── trust enforcement ─────────────────────────────────────────────────────────
@@ -133,8 +147,83 @@ def _detect_installed(harness: str, cli_path: str | None = None) -> str | None:
                 return m.group(1)
         except (FileNotFoundError, OSError, subprocess.TimeoutExpired):
             continue
-    log.warning("[%s] installed CLI not found on PATH; falling back to pinned", harness)
+    log.warning("[%s] installed CLI not found on PATH", harness)
     return None
+
+
+# ── Claude Code -> claude-agent-sdk ───────────────────────────────────────────
+
+_PYPI_CLAUDE_SDK = "https://pypi.org/pypi/claude-agent-sdk/json"
+_CLI_CACHE_FILE = "claude-sdk-cli-versions.json"
+
+
+def _version_key(version: str) -> tuple[int, ...]:
+    return tuple(int(part) for part in version.split("."))
+
+
+def _bundled_cli_version(files: list, trusted_hosts: frozenset[str]) -> str | None:
+    """The Claude Code version a claude-agent-sdk release bundles (None: it bundles none).
+
+    Read from claude_agent_sdk/_cli_version.py in the release's sdist, a small download.
+    """
+    sdist = next(f for f in files if f.get("packagetype") == "sdist")
+    _assert_trusted(sdist["url"], trusted_hosts)
+    request = urllib.request.Request(sdist["url"], headers={"User-Agent": "harness-image/1.0"})
+    with _trusted_opener(trusted_hosts).open(request, timeout=120) as resp:  # noqa: S310 — https-only, redirect-validated
+        data = resp.read()
+    verify_integrity("claude", data, f"sha256:{sdist['digests']['sha256']}")
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        member = next((m for m in tar.getmembers()
+                       if m.name.endswith("/claude_agent_sdk/_cli_version.py")), None)
+        text = tar.extractfile(member).read().decode() if member else ""
+    found = re.search(r"__cli_version__\s*=\s*[\"']([^\"']+)", text)
+    return found[1] if found else None
+
+
+def _find_sdk_for_cli(cli_version: str | None, trusted_hosts: frozenset[str],
+                      cache_dir: Path | None = None) -> tuple[str, str, str, str]:
+    """Return (Claude Code version, claude-agent-sdk version, wheel URI, integrity).
+
+    claude-agent-sdk wheels bundle the Claude Code CLI, so the bundle installs the newest
+    SDK release that bundles *cli_version* and has an aarch64 wheel (with None: the newest
+    release that bundles any). Releases are read newest first; the search stops at the
+    first that bundles an older Claude Code. What a release bundles never changes, so the
+    answers are cached in cache_dir (DATA_DIR) and later plans skip the downloads.
+    """
+    releases = _fetch_json(_PYPI_CLAUDE_SDK, trusted_hosts)["releases"]
+    if cli_version is not None and (not _NUMERIC_VERSION.match(cli_version)
+                                    or _version_key(cli_version) < (2, 0, 0)):
+        hint = f"; {cli_version} is a claude-agent-sdk version" if cli_version in releases else ""
+        raise ValueError("CLAUDE_HARNESS_VERSION is the Claude Code version (2.0.0 or later, "
+                         f"for example 2.1.327), got {cli_version!r}{hint}")
+    cache_file = cache_dir / _CLI_CACHE_FILE if cache_dir else None
+    try:
+        cache = json.loads(cache_file.read_text()) if cache_file and cache_file.is_file() else {}
+    except (OSError, ValueError):
+        cache = {}
+    nearest: list[str] = []
+    for sdk in sorted((v for v in releases if _NUMERIC_VERSION.match(v)), key=_version_key, reverse=True):
+        files = [f for f in releases[sdk] if not f.get("yanked")]
+        if not any(f.get("packagetype") == "sdist" for f in files):
+            continue  # nothing to read the bundled version from
+        if sdk not in cache:
+            cache[sdk] = _bundled_cli_version(files, trusted_hosts)
+            if cache_file:
+                cache_file.parent.mkdir(parents=True, exist_ok=True)
+                cache_file.write_text(json.dumps(cache, indent=1, sort_keys=True))
+        bundled = cache[sdk]
+        if bundled is None:
+            break  # releases from before the SDK bundled the CLI
+        if cli_version is None or bundled == cli_version:
+            wheel = next((f for f in files if f["filename"].endswith("manylinux_2_17_aarch64.whl")), None)
+            if wheel:
+                return bundled, sdk, wheel["url"], f"sha256:{wheel['digests']['sha256']}"
+            continue  # no aarch64 wheel here; an older release may bundle the same Claude Code
+        nearest = nearest[-1:] + [bundled]
+        if _version_key(bundled) < _version_key(cli_version):
+            break
+    seen = f" (nearest bundled: {' and '.join(nearest)})" if nearest else ""
+    raise ValueError(f"No claude-agent-sdk release bundles Claude Code {cli_version or '(any)'}{seen}")
 
 
 # ── latest resolution ─────────────────────────────────────────────────────────
@@ -153,20 +242,6 @@ def _resolve_codex_latest(trusted_hosts: frozenset[str]) -> tuple[str, str, str]
     uri = dist["tarball"]
     integrity = dist.get("integrity", "")
     return latest, uri, integrity
-
-
-def _resolve_claude_latest(trusted_hosts: frozenset[str]) -> tuple[str, str, str]:
-    """Return (version, uri, sha256) for the latest claude-agent-sdk wheel."""
-    meta = _fetch_json("https://pypi.org/pypi/claude-agent-sdk/json", trusted_hosts)
-    latest = meta["info"]["version"]
-    # Find the first wheel url
-    files = meta["releases"].get(latest, [])
-    for f in files:
-        if f["filename"].endswith(".whl"):
-            uri = f["url"]
-            sha256 = f["digests"]["sha256"]
-            return latest, uri, f"sha256:{sha256}"
-    raise RuntimeError(f"No wheel found for claude-agent-sdk {latest}")
 
 
 def _resolve_kiro_latest(version: str | None, trusted_hosts: frozenset[str],
@@ -199,90 +274,51 @@ def _resolve_kiro_latest(version: str | None, trusted_hosts: frozenset[str],
 def resolve(harness: str, source: str | None, explicit_version: str | None,
             trusted_hosts: frozenset[str] | None = None,
             url_template: str | None = None,
-            cli_path: str | None = None) -> ResolvedVersion:
-    """Resolve the version and download URI for one harness.
+            cli_path: str | None = None,
+            cache_dir: Path | None = None) -> ResolvedVersion:
+    """Resolve the version, download URI and installed package for one harness.
 
-    source defaults to "pinned" when None or empty.
-    explicit_version always wins over source-based resolution.
+    explicit_version is the harness version from deploy.properties (for the pinned
+    source, the example's default when unset; see versions.harness_version) and always
+    wins. Without it, installed uses the CLI on this workstation and latest the newest
+    release. cache_dir holds the Claude Code -> claude-agent-sdk answers.
     """
     source = (source or "pinned").lower()
     if source not in HARNESS_SOURCES:
         raise ValueError(
             f"harness_source must be one of {HARNESS_SOURCES}, got {source!r}")
     trusted = trusted_hosts if trusted_hosts is not None else _DEFAULT_TRUSTED_HOSTS
+    key = f"{harness.upper()}_HARNESS_VERSION"
+    version = explicit_version
+    if not version and source == "installed":
+        version = _detect_installed(harness, cli_path)
+        if not version:
+            raise ValueError(f"{harness}: no installed CLI found on this workstation; "
+                             f"set {key} in deploy.properties")
+    if not version and source == "pinned":
+        raise ValueError(f"{key} is not set in deploy.properties (or deploy.properties.example)")
 
-    # --- claude ---------------------------------------------------------------
     if harness == "claude":
-        if source == "pinned" or explicit_version:
-            ver = explicit_version or _v.CLAUDE_SDK_VERSION
-            # Use PyPI JSON for the URI/integrity
-            meta = _fetch_json(
-                f"https://pypi.org/pypi/claude-agent-sdk/{ver}/json", trusted)
-            files = meta.get("urls") or meta.get("releases", {}).get(ver, [])
-            for f in files:
-                if f["filename"].endswith(".whl"):
-                    return ResolvedVersion(
-                        harness, ver, f["url"],
-                        f"sha256:{f['digests']['sha256']}", source)
-            # Source distribution fallback
-            for f in files:
-                uri = f["url"]
-                sha256 = f["digests"]["sha256"]
-                return ResolvedVersion(harness, ver, uri, f"sha256:{sha256}", source)
-            raise RuntimeError(f"No PyPI file found for claude-agent-sdk {ver}")
-        elif source == "installed":
-            ver = _detect_installed(harness, cli_path) or _v.CLAUDE_SDK_VERSION
-            return resolve(harness, "pinned", ver, trusted, url_template, cli_path)
-        else:  # latest
-            ver, uri, integrity = _resolve_claude_latest(trusted)
-            return ResolvedVersion(harness, ver, uri, integrity, source)
-
-    # --- codex ----------------------------------------------------------------
-    elif harness == "codex":
-        if source == "pinned" or explicit_version:
-            ver = explicit_version or _v.CODEX_VERSION
-            pkg = f"@openai/codex@{ver}-linux-arm64"
-            # npm registry
-            meta = _fetch_json(
-                f"https://registry.npmjs.org/@openai/codex/{ver}-linux-arm64",
-                trusted)
-            dist = meta.get("dist", {})
-            return ResolvedVersion(
-                harness, ver,
-                dist.get("tarball", ""),
-                dist.get("integrity", ""),
-                source,
-            )
-        elif source == "installed":
-            ver = _detect_installed(harness, cli_path) or _v.CODEX_VERSION
-            return resolve(harness, "pinned", ver, trusted, url_template, cli_path)
-        else:  # latest
-            ver, uri, integrity = _resolve_codex_latest(trusted)
-            return ResolvedVersion(harness, ver, uri, integrity, source)
-
-    # --- kiro -----------------------------------------------------------------
-    elif harness == "kiro":
-        tpl = url_template or _v.KIRO_CDN_URL_TEMPLATE
-        if source == "pinned" or (source == "installed" and not explicit_version):
-            if source == "installed":
-                ver = _detect_installed(harness, cli_path) or _v.KIRO_VERSION
-            else:
-                ver = explicit_version or _v.KIRO_VERSION
-            uri = tpl.format(version=ver, arch=_v.KIRO_CDN_ARCH)
-            _assert_trusted(uri, trusted)
-            return ResolvedVersion(harness, ver, uri, "", source)
-        elif source == "latest":
-            ver, uri, integrity = _resolve_kiro_latest(
-                explicit_version, trusted, tpl)
-            return ResolvedVersion(harness, ver, uri, integrity, source)
+        version, sdk, uri, integrity = _find_sdk_for_cli(version, trusted, cache_dir)
+        return ResolvedVersion(harness, version, uri, integrity, source, f"claude-agent-sdk=={sdk}")
+    if harness == "codex":
+        if version:
+            dist = _fetch_json(
+                f"https://registry.npmjs.org/@openai/codex/{version}-linux-arm64", trusted).get("dist", {})
+            uri, integrity = dist.get("tarball", ""), dist.get("integrity", "")
         else:
-            ver = explicit_version or _v.KIRO_VERSION
-            uri = tpl.format(version=ver, arch=_v.KIRO_CDN_ARCH)
-            _assert_trusted(uri, trusted)
-            return ResolvedVersion(harness, ver, uri, "", source)
-
-    else:
-        raise ValueError(f"Unknown harness: {harness!r}")
+            version, uri, integrity = _resolve_codex_latest(trusted)
+        return ResolvedVersion(harness, version, uri, integrity, source,
+                               f"@openai/codex@{version}-linux-arm64")
+    if harness == "kiro":
+        template = url_template or _v.KIRO_CDN_URL_TEMPLATE
+        if source == "latest":
+            version, uri, integrity = _resolve_kiro_latest(version, trusted, template)
+            return ResolvedVersion(harness, version, uri, integrity, source)
+        uri = template.format(version=version, arch=_v.KIRO_CDN_ARCH)
+        _assert_trusted(uri, trusted)
+        return ResolvedVersion(harness, version, uri, "", source)
+    raise ValueError(f"Unknown harness: {harness!r}")
 
 
 # ── approval token ────────────────────────────────────────────────────────────
@@ -323,6 +359,7 @@ def write_lock(data_dir: Path, entries: list[ResolvedVersion], token: str) -> No
             "uri": r.uri,
             "integrity": r.integrity,
             "source": r.source,
+            "package": r.package,
             "token": token,
         }
     (data_dir / LOCK_FILE).write_text(json.dumps(existing, indent=2))

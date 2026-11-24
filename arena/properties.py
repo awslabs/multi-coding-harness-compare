@@ -130,25 +130,27 @@ KEYS = (
     Key("CLAUDE_HARNESS_SOURCE", ("harnesses.claude.harness_source",), kind="harness_source",
         redeploy="agentcore-deploy: the bundle is rebuilt from the new source",
         doc="pinned (default) | installed | latest. How the Claude Code version for the AgentCore "
-            "bundle is selected. installed detects the version on this workstation."),
+            "bundle is selected: pinned uses CLAUDE_HARNESS_VERSION, installed the version on this "
+            "workstation, latest the newest release. installed and latest apply only while "
+            "CLAUDE_HARNESS_VERSION is unset."),
     Key("CODEX_HARNESS_SOURCE", ("harnesses.codex.harness_source",), kind="harness_source",
         redeploy="agentcore-deploy: the bundle is rebuilt from the new source",
         doc="pinned (default) | installed | latest. How the Codex version for the AgentCore bundle "
-            "is selected."),
+            "is selected; as CLAUDE_HARNESS_SOURCE."),
     Key("KIRO_HARNESS_SOURCE", ("harnesses.kiro.harness_source",), kind="harness_source",
         redeploy="agentcore-deploy: the bundle is rebuilt from the new source",
         doc="pinned (default) | installed | latest. How the Kiro version for the AgentCore bundle "
-            "is selected."),
+            "is selected; as CLAUDE_HARNESS_SOURCE."),
     Key("CLAUDE_HARNESS_VERSION", ("harnesses.claude.harness_version",),
-        redeploy="agentcore-deploy: the bundle is rebuilt at the pinned version",
-        doc="Optional. Explicit Claude Code version for the AgentCore bundle "
-            "(overrides the source strategy's resolution)."),
+        redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
+        doc="Claude Code version for the AgentCore bundle (default in deploy.properties.example); "
+            "the deploy installs the claude-agent-sdk release that bundles it."),
     Key("CODEX_HARNESS_VERSION", ("harnesses.codex.harness_version",),
-        redeploy="agentcore-deploy: the bundle is rebuilt at the pinned version",
-        doc="Optional. Explicit Codex version for the AgentCore bundle."),
+        redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
+        doc="Codex CLI version for the AgentCore bundle (default in deploy.properties.example)."),
     Key("KIRO_HARNESS_VERSION", ("harnesses.kiro.harness_version",),
-        redeploy="agentcore-deploy: the bundle is rebuilt at the pinned version",
-        doc="Optional. Explicit Kiro version for the AgentCore bundle."),
+        redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
+        doc="Kiro CLI version for the AgentCore bundle (default in deploy.properties.example)."),
     Key("HARNESS_TRUSTED_SOURCES", ("harness_image.trusted_sources",), kind="comma_list",
         redeploy="agentcore-deploy: the next bundle fetch uses the new allowlist",
         doc="Comma-separated https hostnames downloads may come from. "
