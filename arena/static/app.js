@@ -1,8 +1,10 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 const $ = (id) => document.getElementById(id);
-const names = {claude: "Claude Code", codex: "Codex", kiro: "Kiro"};
-const icons = {claude: "✳", codex: "⌘", kiro: "◈"};
+const names = {claude: "Claude Code", codex: "Codex", kiro: "Kiro", copilot: "GitHub Copilot"};
+const icons = {claude: "✳", codex: "⌘", kiro: "◈", copilot: "◉"};
+// A new comparison starts with these slots; any slot can switch to any harness in names.
+const defaultSlotHarnesses = ["claude", "codex", "kiro"];
 const efforts = ["low", "medium", "high", "xhigh", "max"];
 const terminal = new Set(["blocked", "failed", "cancelled", "limit_exhausted", "interrupted", "verified_complete", "evaluated_failed", "evaluated_incomplete"]);
 const completedEvaluations = new Set(["verified_complete", "evaluated_failed"]);
@@ -19,6 +21,7 @@ const testCoverageOptions = [
 ];
 let testReviewSignature = "";
 let connected = false, connecting = false;
+let pluginsPrefilled=false;
 let taskSubmitting = false;
 // Follow-up recipients per comparison: the run IDs switched ON.
 const harnessDrafts = new Map();
@@ -68,7 +71,7 @@ function newSlot(harness) {
   return {key: `s${++slotKeys}`, harness, model: "", effort: "", configuration: null, on: true};
 }
 function draftSlots() {
-  if(!slotDrafts.length) slotDrafts = Object.keys(names).map(h => newSlot(h));
+  if(!slotDrafts.length) slotDrafts = defaultSlotHarnesses.map(h => newSlot(h));
   return slotDrafts;
 }
 function draftSlot(key) {
@@ -549,6 +552,13 @@ function renderConfigChoices() {
     }
   }
 }
+// PLUGINS from deploy.properties, filled in once: loadSystem runs every few seconds, and
+// what the person typed or removed since is theirs.
+function prefillPlugins(defaults) {
+  if (pluginsPrefilled || !Array.isArray(defaults)) return;
+  pluginsPrefilled = true;
+  if (!$("plugins").value.trim()) $("plugins").value = defaults.join("\n");
+}
 async function loadSystem() {
   system = await api("/system");
   updateTestCoverageAvailability();
@@ -561,6 +571,7 @@ async function loadSystem() {
   if (!system.judge_configured) notes.push("No Strands judge configured. Relevance and automatic acceptance generation will be unavailable; supply a validation plan for executable task evidence.");
   $("system-warning").textContent = notes.join(" ");
   $("system-warning").classList.toggle("hidden", !notes.length);
+  prefillPlugins(system.plugins);
   renderArtifactReadiness();
 }
 function selectedJudgeModel() {
@@ -906,7 +917,7 @@ function renderTestReview() {
       <div class="test-coverage-grid">${testCoverageChoices("review-test-coverage",draft.test_coverage)}</div>
       <p class="subtle">Changing coverage creates a fresh proposal for your approval, using the same application requirements.</p>
       <button id="update-test-coverage" type="button" class="secondary" ${draft.test_coverage===coverage?"disabled":""}>Regenerate test proposal</button></fieldset>` : ""}
-    <p>The same approved scenarios apply to Claude Code, Codex and Kiro, each tested against its own code.${review.mode==="saved_code" ? " Test revisions reuse the saved implementations and retain previous results." : approvalRecorded ? " Your approval and answers are saved." : " Coding continues independently; test development and evaluation wait for approval."}</p>
+    <p>The same approved scenarios apply to every slot's harness, each tested against its own code.${review.mode==="saved_code" ? " Test revisions reuse the saved implementations and retain previous results." : approvalRecorded ? " Your approval and answers are saved." : " Coding continues independently; test development and evaluation wait for approval."}</p>
     ${preparing ? `<p class="notice">${review.status==="queued" ? "The shared test planner is queued." : "The shared planner is preparing the test cases."} The scenarios and review questions will appear here when the proposal is complete. Approval is not available yet.</p>
       <p id="test-proposal-progress" role="status">${esc(progress)}</p>` : ""}
     ${developing ? `<p class="notice">${review.generation_status==="generating" ? "The shared planner is writing executable tests from your approved scenarios." : "Executable test development is queued."} Your answers are recorded; you do not need to enter them again.</p>
@@ -1036,6 +1047,24 @@ function recommendationText(comparison) {
   }
   return message;
 }
+// Render the plugin summary for the selected comparison. All manifest values are passed
+// through esc() — manifests are untrusted repository text (ARCC: encode at the sink).
+function renderPlugins() {
+  const el = $("comparison-plugins");
+  if (!el) return;
+  const plugins = current?.plugins;
+  if (!plugins || !plugins.length) { el.classList.add("hidden"); el.innerHTML = ""; return; }
+  el.classList.remove("hidden");
+  el.innerHTML = `<details class="plugins-summary"><summary>Plugins (${esc(plugins.length)})</summary><ul class="plugins-list">${
+    plugins.map(p => {
+      const servers = Object.keys(p.mcp_servers || {});
+      return `<li><b>${esc(p.name)}</b> <code>${esc((p.source?.commit || "").slice(0, 8))}</code> · ${esc(p.source?.text || "")}${
+        (p.skills || []).length ? ` · ${esc(p.skills.length)} skill${p.skills.length === 1 ? "" : "s"}` : ""}${
+        servers.length ? ` · MCP: ${esc(servers.join(", "))}` : ""}${
+        p.description ? `<div class="subtle">${esc(p.description)}</div>` : ""}</li>`;
+    }).join("")
+  }</ul></details>`;
+}
 function render() {
   $("page-title").textContent=current?`Comparison ${current.id.slice(0,8)}`:"New comparison";
   $("conversation").innerHTML=current?`<div class="conversation-task">${esc(current.prompt)}</div>${current.answers.map(a=>{const fu=a.kind==="follow_up"||a.question==="User specification revision";return`<div class="conversation-answer${fu?" follow-up":""}"><small>${fu?`Follow-up to ${esc(recipientNames(a))}`:`Shared requirement · ${esc(a.question)}`}</small><div>${esc(typeof a.answer==="string"?a.answer:JSON.stringify(a.answer))}</div></div>`;}).join("")}`:"";
@@ -1049,6 +1078,9 @@ function render() {
   if(!$("test-coverage-choices").innerHTML) {
     $("test-coverage-choices").innerHTML=testCoverageChoices("test-coverage","focused");
   }
+  // Plugins fieldset: shown only on new comparisons; summary div shown on selected comparisons.
+  $("plugins-fieldset").classList.toggle("hidden",!!current);
+  renderPlugins();
   renderHarnessSelection();
   updateTestCoverageAvailability();
   updateProjectControls();
@@ -1275,7 +1307,10 @@ $("task-form").onsubmit=async(event)=>{
       const repository=$("project-mode").value==="repository"?$("repository").value.trim():null;
       if(repository === "") throw Error("Browse to a project folder or enter its path.");
       const test_coverage=document.querySelector('[name="test-coverage"]:checked')?.value || "focused";
-      const c=await api("/comparisons",{prompt,repository,participants,...judgeRequest(),planning_model:$("planning-model").value||null,test_coverage,validation_plan:plan?JSON.parse(plan):null});
+      // Exactly the lines shown, which start as the configured default; none is none.
+      const plugins=$("plugins").value.split("\n").map(l=>l.trim()).filter(Boolean);
+      if(plugins.length) toast(`Fetching ${plugins.length===1?"the plugin":plugins.length+" plugin lines"}…`);
+      const c=await api("/comparisons",{prompt,repository,participants,...judgeRequest(),planning_model:$("planning-model").value||null,test_coverage,validation_plan:plan?JSON.parse(plan):null,plugins});
       $("prompt").value="";await select(c.id);
     }
   }catch(e){toast(e.message);}finally{taskSubmitting=false;renderHarnessSelection();updateTestCoverageAvailability();}

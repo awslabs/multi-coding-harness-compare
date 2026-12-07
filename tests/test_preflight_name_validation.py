@@ -81,16 +81,22 @@ class ValidateRuntimeNamePrefixTests(unittest.TestCase):
             self.validate("")
 
     def test_too_long_for_derived_name_raises(self):
-        # prefix + "_claude" must fit 48 characters; 48 - 7 = 41
+        # prefix + "_copilot" (the longest harness name) must fit 48 characters; 48 - 8 = 40
         long_prefix = "A" * 42
         with self.assertRaises(ValueError) as cm:
             self.validate(long_prefix)
         self.assertIn("too long", str(cm.exception))
 
     def test_maximum_safe_prefix_length(self):
-        # 41 chars: "A" * 41 → "A"*41 + "_claude" = 48 chars exactly
-        prefix = "A" * 41
+        # 40 chars: "A" * 40 → "A"*40 + "_copilot" (the longest harness name) = 48 chars exactly
+        prefix = "A" * 40
         self.validate(prefix)  # must not raise
+
+    def test_prefix_must_leave_room_for_copilot(self):
+        # 41 chars fit "_claude" but not "_copilot" (49 characters).
+        with self.assertRaises(ValueError) as ctx:
+            self.validate("A" * 41)
+        self.assertIn("_copilot", str(ctx.exception))
 
 
 class ValidateIamRoleNameTests(unittest.TestCase):

@@ -52,12 +52,15 @@ async def discover(harness):
 
     if harness == "codex":
         command = codex_command("app-server")
+    elif harness == "copilot":
+        # The sandbox supplies Copilot's provider variables; listing models sends no prompt.
+        command = [os.environ.get("MCHC_COPILOT_CLI", "copilot"), "--acp"]
     else:
         from .adapters.kiro import acp_command
         command = acp_command("kiro-cli", await version("kiro-cli", "--version", timeout=60))
     rpc = await RPC(command, reject_request, ignore_notification).start()
     try:
-        client = {"name": "mchc", "version": "1.4.0"}
+        client = {"name": "mchc", "version": "1.5.0"}
         if harness == "codex":
             await rpc.call("initialize", {"clientInfo": client,
                 "capabilities": {"experimentalApi": True}}, 60)
@@ -89,9 +92,23 @@ async def discover(harness):
                         "availability_verified": True}
             return {"models": models, "source": "Codex model/list"}
         await rpc.call("initialize", {"protocolVersion": 1,
-            "clientCapabilities": {}, "clientInfo": client}, 20)
+            "clientCapabilities": {}, "clientInfo": client}, 60 if harness == "copilot" else 20)
         session = await rpc.call("session/new", {"cwd": os.getcwd(), "mcpServers": []}, 30)
         native = session.get("models", {})
+        if harness == "copilot":
+            # Copilot names its entry for the configured model after the Bedrock ID it sends;
+            # slots select by that ID. "auto" picks among GitHub-hosted models, not these.
+            efforts = next((o for o in session.get("configOptions") or []
+                            if o.get("id") == "reasoning_effort"), None)
+            levels = [v["value"] for v in (efforts or {}).get("options", []) if v.get("value")]
+            configured = os.environ.get("COPILOT_MODEL")
+            return {"models": [
+                {"id": m.get("name") if m["modelId"] == configured and m.get("name") else m["modelId"],
+                 "name": m.get("name", m["modelId"]), "description": "Bedrock via GitHub Copilot",
+                 "is_default": m["modelId"] == native.get("currentModelId"),
+                 **({"efforts": levels} if efforts else {})}
+                for m in native.get("availableModels", []) if m.get("modelId") != "auto"],
+                "source": "Copilot ACP session models"}
         return {"models": [
             {"id": m["modelId"], "name": m.get("name", m["modelId"]),
              "description": m.get("description", ""),

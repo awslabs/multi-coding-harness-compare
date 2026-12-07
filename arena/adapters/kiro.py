@@ -6,7 +6,9 @@ import os
 import re
 
 from arena.bridge import ROOT, ask, atomic_json
-from .common import BRIDGE_SERVER, RPC, HarnessTurnError, emit, session_missing, version
+from .common import (BRIDGE_SERVER, RPC, HarnessTurnError, emit,
+                     plugin_mcp_servers, plugin_mcp_to_kiro,
+                     session_missing, version)
 
 
 def metadata_usage(params, turn_key):
@@ -153,13 +155,25 @@ class KiroAdapter:
         try:
             result = await self.rpc.call("initialize", {"protocolVersion": 1,
                 "clientCapabilities": {},
-                "clientInfo": {"name": "mchc", "version": "1.4.0"}}, setup_seconds)
+                "clientInfo": {"name": "mchc", "version": "1.5.0"}}, setup_seconds)
             emit("capabilities", result)
             servers = [{"name": "arena", **BRIDGE_SERVER,
                         "env": [{"name": key, "value": value} for key, value in BRIDGE_SERVER["env"].items()]}]
             for name, server in config.get("mcp_servers", {}).items():
                 if name != "arena":
                     servers.append({"name": name, **server})
+            # The comparison's plugins: Kiro does not load Claude Code plugins, so their
+            # MCP servers join the configured ones (their skills are in HOME already). ACP
+            # agents refuse a session with a remote server type they do not advertise.
+            remote = result.get("agentCapabilities", {}).get("mcpCapabilities", {})
+            for name, server in plugin_mcp_servers(self.turn.get("plugins"), plugin_mcp_to_kiro,
+                                                   {"arena", *config.get("mcp_servers", {})}, "Kiro",
+                                                   set(config.get("env") or [])).items():
+                if "type" in server and not remote.get(server["type"]):
+                    emit("diagnostic", {"text": f"Plugin MCP server {name!r} is not available to Kiro: "
+                                                f"this Kiro does not advertise {server['type']} MCP servers."})
+                    continue
+                servers.append({"name": name, **server})
             params = {"cwd": self.turn.get("workspace", "/workspace"), "mcpServers": servers}
             resuming = bool(self.session_id)
             if resuming:

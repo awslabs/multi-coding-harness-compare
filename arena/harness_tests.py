@@ -19,10 +19,11 @@ format_fix_feedback(...)     str      Human-readable prompt block for a fix turn
 import ast
 import hashlib
 import json
+import re
 import shlex
 import tomllib
 import configparser
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # ── Constants ────────────────────────────────────────────────────────────────
 
@@ -969,6 +970,44 @@ def format_fix_feedback(
         "Do not change, delete, or weaken locked test files — the application will restore them."
     )
     return "\n".join(lines)
+
+
+# ── Failures another fix turn cannot change ───────────────────────────────────
+
+# The sandbox refuses an operation with EPERM: the check's environment, not its code, decides it.
+_SANDBOX_DENIAL = re.compile(r"\[Errno 1\] Operation not permitted|\bEPERM\b|^sandbox-exec:", re.M)
+# pytest's "path:line: Exception" line names the file the error was raised in.
+_RAISED_IN = re.compile(r"^(?P<path>[^\s:]+):\d+: (?P<error>\w+)$", re.M)
+
+
+def unchangeable_failure(check: dict, locked_files) -> str | None:
+    """Why no change to the implementation can make this failing check pass, or None.
+
+    Fix turns may change only the implementation: the tests are locked. An environment the
+    evaluation could not provide stays as it is, and so does an operation the sandbox refuses
+    inside a locked test (binding a port it does not assign, say). A refusal raised in the
+    implementation is not counted: the implementation can stop doing what was refused.
+    """
+    if check.get("status") == "infrastructure_error":
+        return check.get("classification") or "the evaluation environment could not run it"
+    log = check.get("log") or ""
+    if not _SANDBOX_DENIAL.search(log):
+        return None
+    raised = [m["path"] for m in _RAISED_IN.finditer(log) if m["error"] in ("PermissionError", "OSError")]
+    locked = {PurePosixPath(p).as_posix() for p in locked_files}
+    if raised and not any(PurePosixPath(p).as_posix() in locked for p in raised):
+        return None
+    return "a sandbox permission denial in a locked test"
+
+
+def failure_signature(failing: list[dict]) -> tuple:
+    """How the failing checks failed, without what differs from run to run (numbers, addresses)."""
+    def essence(log):
+        lines = [line.strip() for line in log.splitlines()
+                 if line.startswith("E ") or _RAISED_IN.match(line) or re.search(r"\w+(Error|Exception):", line)]
+        text = "\n".join(lines[-20:]) or log.strip()[-500:]
+        return re.sub(r"\d+", "#", re.sub(r"0x[0-9a-fA-F]+", "0x", text))
+    return tuple(sorted((c.get("id", "?"), c.get("status"), essence(c.get("log") or "")) for c in failing))
 
 
 # ── Convenience: truncate log to bounded tail ─────────────────────────────────

@@ -22,6 +22,7 @@ from pathlib import Path
 
 from . import properties as props
 from .agentcore_provision import runtime_name as _runtime_name
+from .store import HARNESS_NAMES
 
 PLACEHOLDERS = ("YOUR_", "/absolute/path/to/")
 FREE_BYTES_WANTED = 3 * 1024 ** 3
@@ -195,7 +196,7 @@ class Preflight:
             return
         from .host_setup import authentication_plan
         cfg = self.config
-        for name in ("claude", "codex", "kiro"):
+        for name in self.harness_names():
             try:
                 plan = authentication_plan(cfg, name)
             except Exception as exc:
@@ -203,14 +204,55 @@ class Preflight:
             blocked = plan.get("blocked")
             self.add(f"{name}-authentication", "fail" if blocked else "pass",
                      blocked or plan.get("method", ""), blocked or "", "human")
+        if "copilot" in cfg.harnesses:
+            self.copilot_endpoint(cfg.harnesses["copilot"])
         if cfg.runtime == "native":
-            for name, executable in (("codex", "codex"), ("kiro", "kiro-cli")):
+            for name, executable in (("codex", "codex"), ("kiro", "kiro-cli"), ("copilot", "copilot")):
+                if name not in cfg.harnesses:
+                    continue
                 found = cfg.harnesses[name].cli_path or shutil.which(executable)
+                install = (f"install the GitHub Copilot CLI from the npm registry: npm install -g "
+                           f"@github/copilot@{self.copilot_version() or 'latest'}"
+                           if name == "copilot" else f"install {executable}")
                 self.add(f"{name}-cli", "pass" if found else "fail", found or f"{executable} not on PATH",
-                         f"install {executable}, or set {name.upper()}_CLI_PATH in deploy.properties",
+                         f"{install}, or set {name.upper()}_CLI_PATH in deploy.properties",
                          "human", "native")
         else:
             self.codex_provider()
+
+    def harness_names(self):
+        """Every harness, in order; a configuration always has them all (Config.every_harness)."""
+        return [name for name in HARNESS_NAMES if name in self.config.harnesses]
+
+    def copilot_endpoint(self, copilot):
+        """COPILOT_MODEL must be served through an API GitHub Copilot speaks, at the URL it is sent to."""
+        from .adapters.copilot import API_NAMES, API_PATHS, bedrock_api
+        api = bedrock_api(copilot.model) if copilot.model else None
+        if copilot.provider:
+            # Bedrock serves Claude and the other models at different paths; one URL fits only some.
+            self.add("copilot-endpoint", "warn",
+                     f"COPILOT_PROVIDER_BASE_URL sends every GitHub Copilot model to {copilot.provider}",
+                     "leave COPILOT_PROVIDER_BASE_URL unset unless it is a gateway that serves every model "
+                     "Copilot slots choose: unset, each model goes to the Bedrock runtime API that serves it "
+                     "(/anthropic for Claude, /openai/v1 for the others)", "human")
+        elif not copilot.model:
+            self.add("copilot-endpoint", "pass", "COPILOT_MODEL is not set; each GitHub Copilot slot names its model")
+        elif api:
+            self.add("copilot-endpoint", "pass",
+                     f"{copilot.model}: the Bedrock runtime's {API_NAMES[api]} ({API_PATHS[api]})")
+        else:
+            self.add("copilot-endpoint", "fail",
+                     f"{copilot.model} is served by Bedrock only through InvokeModel and Converse, "
+                     "which GitHub Copilot does not speak",
+                     "set COPILOT_MODEL to a model Bedrock serves through the Anthropic Messages API "
+                     "(Claude Haiku 4.5, Opus 4.7 and later) or an OpenAI-compatible API, for example "
+                     "us.anthropic.claude-sonnet-5-5, us.openai.gpt-5.6-sol or qwen.qwen3-coder-480b-a35b-v1:0",
+                     "human")
+
+    def copilot_version(self):
+        """The GitHub Copilot CLI version deploy.properties pins (or the example's default)."""
+        from harness_image.versions import harness_version
+        return harness_version(self.values, "copilot")
 
     def drift(self):
         """Cached runtime records from another region, account, name prefix or transfer prefix.
@@ -396,6 +438,9 @@ class Preflight:
         wanted = {"judge": (cfg.judge_model, cfg.judge_region), "planning": (cfg.planning_model, cfg.judge_region)}
         if cfg.runtime == "agentcore":
             wanted |= {name: (cfg.harnesses[name].model, cfg.agentcore.region) for name in ("claude", "codex")}
+        # GitHub Copilot invokes Bedrock in AWS_REGION on every runtime.
+        if "copilot" in cfg.harnesses:
+            wanted["copilot"] = (cfg.harnesses["copilot"].model, cfg.agentcore.region)
         wanted = {role: pair for role, pair in wanted.items() if pair[0]}
         active = {}
         for role, (model, region) in wanted.items():
@@ -445,7 +490,7 @@ class Preflight:
                      "grant bedrock-agentcore:ListAgentRuntimes to this profile", "human", "agentcore")
             return
         try:
-            expected = [_runtime_name(cfg.runtime_name_prefix, h, namespace) for h in ("claude", "codex", "kiro")]
+            expected = [_runtime_name(cfg.runtime_name_prefix, h, namespace) for h in HARNESS_NAMES]
         except ValueError as exc:
             # A bad AGENTCORE_RUNTIME_NAME_PREFIX surfaces here as a configuration problem,
             # not a preflight defect.  Emit a clear human-gate check with the fix.
@@ -462,8 +507,8 @@ class Preflight:
         missing = [name for name in expected if name not in names]
         self.add("agentcore-runtimes", "fail" if missing else "pass",
                  ("not deployed: " + ", ".join(missing)) if missing else "deployed: " + ", ".join(expected),
-                 "a human must authorize creating them (an IAM role, S3 objects and three runtimes); then "
-                 "run ./bootstrap.sh --deploy", "deploy", "agentcore")
+                 f"a human must authorize creating them (an IAM role, S3 objects and {len(expected)} "
+                 "runtimes); then run ./bootstrap.sh --deploy", "deploy", "agentcore")
         # Check for leftover secret objects from previous sessions.
         try:
             import asyncio
@@ -567,7 +612,7 @@ class Preflight:
             return  # harness_image package not present; skip gracefully
         lock = read_lock(self.config.root)
         non_pinned = []
-        for harness in ("claude", "codex", "kiro"):
+        for harness in self.harness_names():
             source = self.values.get(f"{harness.upper()}_HARNESS_SOURCE") or "pinned"
             if source != "pinned":
                 non_pinned.append((harness, source))
@@ -602,7 +647,7 @@ class Preflight:
         effective_choice = self.config.default_configuration_choice
         reads_ws = (effective_choice == "default")
         parts = []
-        for name in ("claude", "codex", "kiro"):
+        for name in self.harness_names():
             try:
                 auth = authentication_plan(self.config, name)
             except Exception:
@@ -643,7 +688,7 @@ class Preflight:
         """
         if self.config is None:
             return
-        for name in ("claude", "codex", "kiro"):
+        for name in self.harness_names():
             tpl = self.config.harnesses[name].home_template
             if not tpl:
                 continue
@@ -670,7 +715,7 @@ class Preflight:
             return
         from .host_setup import _expand_globs
         all_unmatched = []
-        for name in ("claude", "codex", "kiro"):
+        for name in self.harness_names():
             cfg = self.config.harnesses[name]
             for key_suffix, values in (
                 ("SKILLS_DIRS", getattr(cfg, "skills_dirs", None) or []),

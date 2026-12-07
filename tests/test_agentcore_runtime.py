@@ -891,6 +891,20 @@ class ClarifySessionStateTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("workspace/app.py", names)
         self.assertIn("home/.codex/sessions/rollout-thread.jsonl", names)
 
+    def test_home_leaves_out_what_uv_installs_and_keeps_other_harness_state(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._tree(root)
+            for rel in (".local/share/uv/python/cpython-3.13-linux/share/terminfo/n/ncr",
+                        ".local/share/kiro-cli/data.sqlite3", ".local/share/uvx/keep"):
+                (root / "home" / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / "home" / rel).write_text("")
+            names = self._names(_result_archive(root / "workspace", root / "home", read_only=False))
+        self.assertTrue({"home/.codex/sessions/rollout-thread.jsonl", "home/.local/share/kiro-cli/data.sqlite3",
+                         "home/.local/share/uvx/keep"} <= names)
+        self.assertFalse(any(n == "home/.local/share/uv" or n.startswith("home/.local/share/uv/")
+                             for n in names))
+
     def test_clarify_without_home_uploads_nothing(self):
         with tempfile.TemporaryDirectory() as td:
             self.assertIsNone(_result_archive(Path(td) / "workspace", Path(td) / "home", read_only=True))
@@ -1006,6 +1020,34 @@ class WorkspaceTransferTests(unittest.IsolatedAsyncioTestCase):
             await self._install(host, _workspace_tar({".mchc-tests.json": "{}"}))
             self.assertTrue((host / "workspace" / ".mchc-tests.json").is_file())
             self.assertFalse((host / "workspace.incoming").exists())
+
+    async def test_the_host_keeps_the_file_a_case_only_alias_points_to(self):
+        # A Linux Python's terminfo: on macOS's case-insensitive disk N/NAME and n/name are
+        # one entry, so the alias would point to itself (or replace the file it names).
+        alias = ("home/.local/lib/terminfo/N/NCR260VT300WPP", "symlink", "../n/ncr260vt300wpp")
+        entry = ("home/.local/lib/terminfo/n/ncr260vt300wpp", "file", b"compiled entry")
+        for order in ([alias, entry], [entry, alias]):
+            with self.subTest(first=order[0][1]), tempfile.TemporaryDirectory() as td:
+                host = Path(td)
+                (host / "workspace").mkdir()
+                await self._install(host, self._tar([("workspace/app.py", "file", b"print('ok')"), *order]))
+                terminfo = host / "home" / ".local" / "lib" / "terminfo"
+                self.assertEqual((terminfo / "n" / "ncr260vt300wpp").read_bytes(), b"compiled entry")
+                self.assertFalse(any(p.is_symlink() for p in terminfo.rglob("*")))
+                self.assertEqual((host / "workspace" / "app.py").read_text(), "print('ok')")
+
+    async def test_a_failed_install_leaves_no_half_tree_and_keeps_the_host_copy(self):
+        # Archiving the run walks everything under it, including a leftover incoming tree.
+        data = self._tar([("workspace/app.py", "file", b"print('remote')"),
+                          ("workspace/../../escape.txt", "file", b"x")])
+        with tempfile.TemporaryDirectory() as td:
+            host = Path(td)
+            (host / "workspace").mkdir()
+            (host / "workspace" / "app.py").write_text("print('host copy')")
+            with self.assertRaises(tarfile.OutsideDestinationError):
+                await self._install(host, data)
+            self.assertFalse((host / "workspace.incoming").exists())
+            self.assertEqual((host / "workspace" / "app.py").read_text(), "print('host copy')")
 
     def test_make_writable_leaves_links_and_their_targets_alone(self):
         from arena.isolation import make_writable

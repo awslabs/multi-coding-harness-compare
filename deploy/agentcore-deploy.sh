@@ -24,7 +24,7 @@
 #   --debug              Verbose logging
 #
 # deploy options:
-#   --harness HARNESS    Include harness (may be repeated; default: claude codex kiro)
+#   --harness HARNESS    Include harness (may be repeated; default: claude codex kiro copilot)
 #   --approve TOKEN      Required for non-pinned source strategies (see plan output)
 #   --no-rebuild         Skip bundle build; re-register runtimes only
 #   --dry-run            Resolve versions; write nothing to AWS

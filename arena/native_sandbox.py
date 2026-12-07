@@ -23,7 +23,10 @@ import time
 from pathlib import Path
 
 from .adapters.common import HarnessTurnError
+from .check_packages import package_environment
 from .config import Config
+from .loopback import (check_environment, check_lane, free_ports, listening_ports, loopback_range,
+                       open_ports, write_hooks)
 from .isolation import command, copy_tree
 
 
@@ -56,7 +59,8 @@ def private_tmp(root):
 
 def tool_paths():
     paths = {}
-    for name in ("node", "npm", "git", "codex", "kiro-cli"):
+    # uv and npx as a workstation has them: projects install and run through them (check_packages).
+    for name in ("node", "npm", "npx", "git", "uv", "uvx", "codex", "kiro-cli", "copilot"):
         found = shutil.which(name)
         if found:
             paths[name] = Path(found).resolve()
@@ -72,20 +76,61 @@ def runtime_roots():
     roots = {Path(sys.prefix).resolve(), Path(sys.base_prefix).resolve(),
              Path(__file__).parent.resolve()}
     for name, path in tool_paths().items():
-        if name in ("node", "npm"):
+        if name in ("node", "npm", "npx"):
             # Include the selected Node installation's standard modules, not
             # another user's global package/configuration directories.
             root = path.parent.parent if name == "node" else path.parent
             if name == "node":
                 roots.add(root)
-        elif name == "kiro-cli":
-            roots.add(path.parent)  # native helper binaries in the same bundle
+        elif name in ("kiro-cli", "copilot"):
+            # Native helper binaries in the same bundle; npm's copilot launcher runs the
+            # platform binary from its own node_modules.
+            roots.add(path.parent)
         else:
             roots.add(path)
     return roots
 
 
-def profile(read_roots, write_roots, ports=(), network=False, graal_signals=False):
+# Files tools look for in parent folders to find a project, workspace, settings or repository.
+# Hidden above an evaluation, the copy under test sits in what looks like a clean folder, as a
+# fresh clone would: no tool adopts the application's own pyproject.toml, settings or .git
+# (uv aborted reading the app's pyproject.toml, which the sandbox denies).
+SURROUNDING_MARKERS = ("pyproject.toml", "uv.toml", ".python-version", ".python-versions",
+                       "package.json", ".npmrc", ".git")
+
+
+def discard_private_tmp(directory):
+    """Remove the TMPDIR private_tmp made for *directory*, once nothing runs in it."""
+    from .isolation import make_writable, remove_tree
+    path = Path("/private/tmp") / ("arena-" + hashlib.sha256(str(Path(directory).resolve()).encode()).hexdigest()[:24])
+    if path.is_dir() and not path.is_symlink() and path.stat().st_uid == os.getuid():
+        make_writable(path)
+        remove_tree(path)
+
+
+def uv_settings_boundary(root):
+    """Where uv stops looking for settings: the first uv.toml it finds, here, not the app's files.
+
+    uv opens uv.toml and pyproject.toml in every parent folder for [tool.uv] settings without
+    checking first that they exist, so a hidden file still aborts it. A uv.toml never makes its
+    folder a project (a pyproject.toml would), and this empty one leaves every setting default.
+    """
+    boundary = Path(root) / "uv.toml"
+    if not boundary.exists():
+        boundary.write_text("# Ends uv's search of parent folders for settings at this evaluation.\n")
+    return boundary
+
+
+def _hidden_surroundings(root):
+    # file-read* alone leaves the entry visible: denying its metadata makes it look absent.
+    return [f"(deny file-read* file-read-metadata (literal {_q(folder / name)}))"
+            for folder in Path(root).resolve().parents for name in SURROUNDING_MARKERS
+            if os.path.lexists(folder / name)]
+
+
+def profile(read_roots, write_roots, ports=(), network=False, graal_signals=False, hide_above=None,
+            loopback=()):
+    """loopback: every port a check may listen on and connect to (arena/loopback.py)."""
     read_roots = {Path(p).resolve() for p in read_roots}
     write_roots = {Path(p).resolve() for p in write_roots}
     system = ["/System", "/bin", "/sbin", "/usr/bin", "/usr/sbin", "/usr/lib",
@@ -162,6 +207,15 @@ def profile(read_roots, write_roots, ports=(), network=False, graal_signals=Fals
     for port in ports:
         rules.append(f'(allow network-bind network-inbound (local tcp "localhost:{port}"))')
         rules.append(f'(allow network-outbound (remote tcp "localhost:{port}"))')
+    if loopback:
+        # One rule per direction listing each port: Seatbelt has no port ranges.
+        rules.append("(allow network-bind network-inbound "
+                     + " ".join(f'(local tcp "localhost:{port}")' for port in loopback) + ")")
+        rules.append("(allow network-outbound "
+                     + " ".join(f'(remote tcp "localhost:{port}")' for port in loopback) + ")")
+    if hide_above is not None:
+        # Last, so these denials win over the blanket file-read-metadata allowance.
+        rules += _hidden_surroundings(hide_above)
     return "\n".join(rules)
 
 
@@ -258,7 +312,7 @@ class Native:
             raise RuntimeError(f"Native sandbox unavailable (exit {code}); run multi-coding-harness-compare start from a normal terminal. " + error.strip())
         paths = {name: str(path) for name, path in tool_paths().items()}
         signature = {"os": platform.platform(), "python": sys.version.split()[0],
-            "python_environment": sys.prefix, "private_environment_version": 4, "tools": {
+            "python_environment": sys.prefix, "private_environment_version": 7, "tools": {
             name: {"path": path, "size": Path(path).stat().st_size,
                    "mtime_ns": Path(path).stat().st_mtime_ns} for name, path in paths.items()}}
         return {"backend": "native", "isolation": "macOS Seatbelt default-deny",
@@ -268,17 +322,22 @@ class Native:
                     "enforcement": "RSS and descendant count sampled once per second; terminate on excess",
                     "cpu_quota": None, "cpu_note": "macOS native processes have no CPU quota"}}
 
-    def _ports(self, root):
+    def _ports(self, root, busy=frozenset()):
+        """A native coding run's eight loopback ports, from loopback_ports, kept across restarts.
+
+        Only these are open to its turns, so no harness reaches a competitor's servers. A run
+        whose folder is gone (archived and evicted) gives its ports back.
+        """
         registry = self.config.root / "native-ports.json"
         values = json.loads(registry.read_text()) if registry.exists() else {}
+        values = {key: ports for key, ports in values.items() if Path(key).exists()}
+        low, high = loopback_range(self.config)
         key = str(root.resolve())
-        if key not in values:
+        if not all(low <= port <= high for port in values.get(key) or [0]):
             # Allocation occurs in the single worker event loop without awaits.
-            start = self.config.native_port_start + 8 * len(values)
-            if start + 7 > 65535:
-                raise RuntimeError("Native port allocation exhausted")
-            values[key] = list(range(start, start + 8))
-            registry.write_text(json.dumps(values))
+            taken = {port for other, ports in values.items() if other != key for port in ports}
+            values[key] = free_ports(self.config, busy, taken)
+        registry.write_text(json.dumps(values))
         return values[key]
 
     async def start(self, run, root, phase):
@@ -293,6 +352,10 @@ class Native:
         # Point 3: block before a kiro turn starts if no login will be available.
         if run["harness"] == "kiro":
             _require_kiro_login(cfg, home)
+        # The comparison's plugins, from the first turn (arena/plugin_setup.py).
+        from .plugin_setup import install_run_plugins
+        plugin_report = install_run_plugins(self.config.root, run, home,
+                                            inherit_host_setup=cfg.inherit_host_setup)
         # Kiro's native macOS path differs from Linux. Copy only this run's
         # private database, including its saved sessions; never the personal HOME.
         linux = home / ".local/share/kiro-cli"
@@ -304,7 +367,7 @@ class Native:
         workspace, bridge, temporary = root / "workspace", root / "bridge", private_tmp(root)
         for p in (workspace, temporary, bridge / "requests", bridge / "answers"):
             p.mkdir(parents=True, exist_ok=True)
-        ports = self._ports(root)
+        ports = self._ports(root, await asyncio.to_thread(listening_ports, False))
         reads = runtime_roots() | {workspace, bridge}
         reads |= {Path(p).expanduser().resolve() for p in self.config.native_read_roots}
         writes = {home, temporary, bridge / "requests"}
@@ -315,6 +378,11 @@ class Native:
         # provider endpoint; MCHC_CODEX_PROVIDER env var is the fallback in the adapter.
         if run["harness"] == "codex" and getattr(cfg, "provider", None):
             env["MCHC_CODEX_PROVIDER"] = cfg.provider
+        if run["harness"] == "copilot":
+            # Copilot's own provider variables; its Bedrock API key comes through cfg.env.
+            from .adapters.copilot import provider_environment
+            env.update(provider_environment(cfg.model_dump(), self.config.agentcore.region
+                                            or self.config.judge_region or self.config.artifact_s3_region))
         host_setup = None
         if cfg.inherit_host_setup:
             from .host_setup import inherit_setup
@@ -330,7 +398,9 @@ class Native:
         policy = profile(reads, writes, ports, network=True, graal_signals=run["harness"] == "claude")
         policy_file = root / "sandbox.sb"
         policy_file.write_text(policy)
-        env.update(PORT=str(ports[0]), ARENA_PORTS=",".join(map(str, ports)))
+        # No PORT: an app that reads it would move off the port its own tests expect, and
+        # checks do not set it either (loopback.check_environment).
+        env.update(ARENA_PORTS=",".join(map(str, ports)))
         name = "arena-" + run["id"]
         self.jobs[name] = {"policy": policy_file, "env": env, "cwd": workspace, "known": {}}
         return {**info, "name": name, "workspace": str(workspace), "ports": ports,
@@ -339,6 +409,8 @@ class Native:
             "kiro_private_home_migrated": migrated,
             "host_setup": host_setup,
             "home_setup": home_setup,
+            "plugins": plugin_report,
+            "home": str(home),
             "configuration": {**cfg.model_dump(exclude={"home_template"}),
                 "home_template_configured": bool(cfg.home_template),
                 "environment_keys_present": [k for k in cfg.env if k in os.environ]}}
@@ -462,45 +534,97 @@ class Native:
                     int(pid): start for pid, start in data.get("known", {}).items()}}
                 await self.stop(file.stem)
 
-    async def execute_check(self, name, execution, acceptance, regression, command_text, cancellation=None):
-        root = execution.parent
-        home, temporary = root / "home", private_tmp(root)
+    async def execute_check(self, name, execution, acceptance, regression, command_text,
+                            cancellation=None, *, lane=None, root=None):
+        """Run one check command in the native macOS sandbox.
+
+        root is the evaluation: the HOME, wheels, verification context, reports and port hooks
+        every check of it shares (default execution.parent). The folder holding execution gets
+        this check's own policy, pytest.ini, uv boundary and TMPDIR, so checks running at once
+        never share them. lane holds the ports (loopback.check_lane); without one, this check
+        takes the whole range alone.
+        """
+        if lane is None:
+            async with check_lane(self.config, cancellation, exclusive=True) as lane:
+                return await self._check(name, execution, acceptance, regression, command_text,
+                                         cancellation, lane, root)
+        return await self._check(name, execution, acceptance, regression, command_text,
+                                 cancellation, lane, root)
+
+    async def _check(self, name, execution, acceptance, regression, command_text, cancellation, lane, root):
+        private = execution.parent
+        root = private if root is None else root
+        home, temporary = root / "home", private_tmp(private)
         home.mkdir(exist_ok=True)
         temporary.mkdir(exist_ok=True)
         reports = root / "reports"
         reports.mkdir(exist_ok=True)
-        policy = root / "check-sandbox.sb"
-        ports = self._ports(root)
+        policy = private / "check-sandbox.sb"
         wheels, context = root / "wheels", root / "verification-context.json"
-        # Stop pytest's upward configuration search at this evaluation. Project
+        # Stop pytest's upward configuration search at this check. Project
         # config inside the checkout still takes precedence; the application's
         # own pyproject.toml must never become the candidate's test config.
-        pytest_config = root / "pytest.ini"
+        pytest_config = private / "pytest.ini"
         if not pytest_config.exists():
-            pytest_config.write_text("[pytest]\ncache_dir = " + str(home / ".cache/pytest") + "\n")
+            pytest_config.write_text("[pytest]\ncache_dir = " + str(private / ".pytest-cache") + "\n")
+        hooks = write_hooks(root)
+        busy = await asyncio.to_thread(listening_ports)
+        ports = free_ports(self.config, busy, lane=lane)
         policy.write_text(profile(runtime_roots() | {acceptance, regression, wheels, context, pytest_config,
-                                                    root / "runtime-probe"},
-                                  {execution, home, temporary, reports}, ports)
+                                                    uv_settings_boundary(private), hooks, root / "runtime-probe"},
+                                  {execution, home, temporary, reports}, ports, hide_above=private,
+                                  loopback=open_ports(self.config, busy, lane=lane))
                           # Pytest lists its root directory during collection.
                           # Grant that directory entry, not its other files.
-                          + f"\n(allow file-read* (literal {_q(root.resolve())}))\n")
+                          + f"\n(allow file-read* (literal {_q(private.resolve())}))\n")
         python = home / ".verification-python/bin/python"
         env = private_environment(home, temporary, execution,
                                   python=python if python.exists() else None)
-        env["PYTHONPATH"] = str(execution)
+        env["PYTHONPATH"] = f"{execution}:{hooks}"
         env.update(PIP_NO_INDEX="1", PIP_FIND_LINKS=str(wheels), PIP_CONFIG_FILE=os.devnull,
                    PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1",
                    MCHC_VERIFICATION_CONTEXT=str(context))
-        env.update(PORT=str(ports[0]), ARENA_PORTS=",".join(map(str, ports)))
+        # uv and npm find offline what the project's install left in this HOME (check_packages).
+        env.update(package_environment(home, online=False))
+        env.update(check_environment(self.config, busy, ports, command_text, hooks, lane=lane))
         self.jobs[name] = {"policy": policy, "env": env, "cwd": execution, "known": {}}
         process = await self.launch(name, ["/bin/sh", "-c", command_text])
+        return await self._finish(name, process, self.config.check_seconds, cancellation)
+
+    async def prepare_project(self, name, root, tree, project, command_text, seconds, cancellation=None,
+                              online=True, private=None):
+        """Run a project's own install command, sandboxed like its checks (check_packages).
+
+        Online, it works in a scratch copy and keeps what it downloads in the checks' private
+        HOME. Offline, it installs from that HOME into the checkout the checks run in. It writes
+        only *tree* and that HOME, and gets no credentials, no acceptance tests and none of this
+        Mac's files. private (default root) holds its policy, uv boundary and TMPDIR, so
+        installs into checks' own copies running at once never share them.
+        """
+        private = root if private is None else private
+        home, temporary = root / "home", private_tmp(private)
+        home.mkdir(exist_ok=True)
+        temporary.mkdir(exist_ok=True)
+        policy = private / f"package-sandbox-{name}.sb"
+        policy.write_text(profile(runtime_roots() | {uv_settings_boundary(private)}, {tree, home, temporary},
+                                  network=online, hide_above=private)
+                          + f"\n(allow file-read* (literal {_q(private.resolve())}))\n")
+        python = home / ".verification-python/bin/python"
+        env = private_environment(home, temporary, project, python=python if python.exists() else None)
+        env.pop("PYTHONPATH", None)
+        env.update(package_environment(home, online=online))
+        self.jobs[name] = {"policy": policy, "env": env, "cwd": project, "known": {}}
+        process = await self.launch(name, ["/bin/sh", "-c", command_text])
+        return await self._finish(name, process, seconds, cancellation)
+
+    async def _finish(self, name, process, seconds, cancellation=None):
         communicate = asyncio.create_task(process.communicate())
         started = time.monotonic()
         try:
             while not communicate.done():
                 if cancellation and cancellation():
                     raise RuntimeError("Comparison cancelled")
-                if time.monotonic() - started >= self.config.check_seconds:
+                if time.monotonic() - started >= seconds:
                     raise TimeoutError()
                 await self.supervise(name)
                 await asyncio.wait({communicate}, timeout=.2)

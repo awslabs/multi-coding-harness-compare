@@ -3,7 +3,8 @@
 """Bundle constants, and where versions come from.
 
 No version is written in code. Harness versions come from deploy.properties
-(CLAUDE_HARNESS_VERSION, CODEX_HARNESS_VERSION, KIRO_HARNESS_VERSION); with the pinned
+(CLAUDE_HARNESS_VERSION, CODEX_HARNESS_VERSION, KIRO_HARNESS_VERSION,
+COPILOT_HARNESS_VERSION); with the pinned
 source an unset key uses its default in deploy.properties.example. The Python packages
 every bundle needs (boto3, mcp) use the versions in requirements.lock, the pins the app
 is tested with.
@@ -11,7 +12,7 @@ is tested with.
 import re
 from pathlib import Path
 
-HARNESSES: tuple[str, ...] = ("claude", "codex", "kiro")
+HARNESSES: tuple[str, ...] = ("claude", "codex", "kiro", "copilot")
 
 # Kiro CDN URL template — placeholders {version} and {arch}
 KIRO_CDN_URL_TEMPLATE: str = (
@@ -19,6 +20,11 @@ KIRO_CDN_URL_TEMPLATE: str = (
     "/{version}/kirocli-{arch}-linux.zip"
 )
 KIRO_CDN_ARCH: str = "aarch64"  # AgentCore microVMs are arm64
+
+# GitHub Copilot CLI publishes one native package per platform on the npm registry;
+# AgentCore microVMs are arm64 Linux with glibc.
+COPILOT_NPM_PACKAGE: str = "@github/copilot-linux-arm64"
+COPILOT_NPM_REGISTRY: str = "https://registry.npmjs.org"
 
 # Lambda-style bundle size limits (80% of hard AgentCore ceilings)
 ZIP_CEILING: int = int(250 * 1024 * 1024 * 0.80)

@@ -123,8 +123,9 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result[0].score, .7)
         self.assertEqual([a["outcome"] for a in attempts],
                          ["invalid_response", "invalid_response", "completed"])
-        self.assertEqual([c.args[0] for c in sleep.await_args_list], [2.5, 4.5])
-        self.assertEqual([a["retry_delay_seconds"] for a in attempts[:2]], [2.5, 4.5])
+        # backoff_delay(0, 4.0, 120) with uniform() mocked to 0.5 → 0.5 each time
+        self.assertEqual([c.args[0] for c in sleep.await_args_list], [0.5, 0.5])
+        self.assertEqual([a["retry_delay_seconds"] for a in attempts[:2]], [0.5, 0.5])
         self.assertEqual([e["outcome"] for e in events],
                          ["running", "invalid_response", "running", "invalid_response", "running", "completed"])
         inputs = [c.args[0] for c in evaluator.evaluate_async.await_args_list]
@@ -174,7 +175,8 @@ class JudgeRetryTests(unittest.IsolatedAsyncioTestCase):
             _, attempts, error = await request_judge(self.request, self.cfg)
         self.assertIsNone(error)
         self.assertEqual([a["outcome"] for a in attempts], ["timeout", "completed"])
-        sleep.assert_awaited_once_with(2.5)
+        # backoff_delay(0, 4.0, 120) with uniform() mocked to 0.5 → 0.5
+        sleep.assert_awaited_once_with(0.5)
         self.assertNotIn("judge_response_correction", evaluator.evaluate_async.await_args_list[1].args[0].input)
 
     async def test_correction_survives_an_intervening_timeout(self):

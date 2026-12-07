@@ -94,6 +94,8 @@ DEFAULT_HOME_SOURCES = {
     # expects; the native runtime mirrors it into Library/Application Support for a
     # local run. Non-secret configuration is in KIRO_CONFIG_SOURCE below.
     "kiro": (None, _KIRO_DATA_FALLBACK, ".local/share/kiro-cli"),
+    # COPILOT_HOME, else ~/.copilot (copilot help config, "Files and directories").
+    "copilot": ("COPILOT_HOME", "~/.copilot", ".copilot"),
 }
 
 # Kiro's global configuration directory — steering files, agents, skills, MCP config.
@@ -107,6 +109,9 @@ DEFAULT_HOME_CONFIG = {
     "codex": ("config.toml", "AGENTS.md", "AGENTS.override.md"),
     # settings/mcp.json from ~/.kiro/settings/mcp.json
     "kiro": ("settings/mcp.json",),
+    # config.json is Copilot's own state (trusted folders, signed-in accounts) and
+    # providers.json can hold API keys; neither is copied.
+    "copilot": ("settings.json", "copilot-instructions.md", "mcp-config.json"),
 }
 
 # Directories (relative to the source dir) copied from a defaulted source.
@@ -118,6 +123,7 @@ DEFAULT_HOME_DIRS: dict[str, tuple] = {
     "codex": ("prompts", "rules", "skills"),
     # hooks/ is optional and only copied if present.
     "kiro": ("steering", "agents", "skills", "hooks"),
+    "copilot": ("instructions", "agents", "skills", "hooks"),
 }
 
 # A login is never copied implicitly. Naming one of these in refresh_files is the
@@ -126,6 +132,16 @@ HOME_SECRETS = {
     "claude": (".credentials.json",),
     "codex": ("auth.json",),
     "kiro": ("data.sqlite3",),
+    # Copilot's saved providers can hold API keys; the app gives it its key another way.
+    "copilot": ("providers.json",),
+}
+
+# Credentials a harness takes from its environment rather than from a file in HOME:
+# forwarded only when also named in its env passthrough, and on AgentCore carried in
+# the per-turn secrets object, never in the job tarball. GitHub Copilot's Amazon
+# Bedrock API key is entered when the services start and is never written to disk.
+ENV_SECRETS = {
+    "copilot": ("COPILOT_PROVIDER_API_KEY",),
 }
 
 # Maximum bytes of non-secret config copied from defaults per harness.
@@ -134,7 +150,7 @@ HOME_CONFIG_SIZE_CAP_BYTES = 50 * 1024 * 1024  # 50 MB (default)
 
 # File names never copied from a config source.
 _NEVER_COPY_NAMES = frozenset({
-    "data.sqlite3", "auth.json", ".credentials.json",
+    "data.sqlite3", "auth.json", ".credentials.json", "providers.json",
 })
 # File suffixes indicating databases or credential files that must not be copied.
 _NEVER_COPY_SUFFIXES = frozenset({".sqlite", ".sqlite3", ".db", ".credentials"})
@@ -340,8 +356,8 @@ def _list_config_entries(harness: str, source: Path, config_include: list,
                 mcp_secret_names.update(_detect_mcp_secret_names(servers))
             except Exception:
                 pass
-    elif harness == "kiro":
-        mcp_path = source / "settings" / "mcp.json"
+    elif harness in ("kiro", "copilot"):
+        mcp_path = source / ("settings/mcp.json" if harness == "kiro" else "mcp-config.json")
         if mcp_path.is_file():
             try:
                 data = json.loads(mcp_path.read_text())
@@ -675,6 +691,8 @@ def _apply_skills_dirs(harness: str, skills_dirs: list, home: Path) -> dict:
         dest_root = home / ".agents" / "skills"
     elif harness == "kiro":
         dest_root = home / ".kiro" / "skills"
+    elif harness == "copilot":
+        dest_root = home / ".copilot" / "skills"
     else:
         return {"copied": [], "unmatched": list(skills_dirs)}
 
@@ -703,6 +721,8 @@ def _apply_steering_files(harness: str, steering_files: list, home: Path) -> dic
     *.md files inside them.  For Claude: files go into .claude/rules/ (each as-is).
     For Codex: files are concatenated into .codex/AGENTS.md in order.
     For Kiro: files go into .kiro/steering/ (each as-is).
+    For GitHub Copilot: files go into .copilot/instructions/ as <name>.instructions.md,
+    the personal instructions Copilot reads.
     Returns {"used": [...], "unmatched": [...]}.
     """
     if not steering_files:
@@ -745,6 +765,13 @@ def _apply_steering_files(harness: str, steering_files: list, home: Path) -> dic
         dest_dir.mkdir(parents=True, exist_ok=True)
         for src in paths:
             _copy_file(src, dest_dir / src.name)
+            used.append(str(src))
+    elif harness == "copilot":
+        dest_dir = home / ".copilot" / "instructions"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for src in paths:
+            name = src.name if src.name.endswith(".instructions.md") else f"{src.stem}.instructions.md"
+            _copy_file(src, dest_dir / name)
             used.append(str(src))
     return {"used": used, "unmatched": unmatched}
 
@@ -806,7 +833,7 @@ def _apply_mcp_config(harness: str, mcp_config: str, home: Path,
         return {"merged": bool(servers), "servers": sorted(servers),
                 "secret_names": _detect_mcp_secret_names(servers), "unmatched": unmatched}
 
-    elif harness == "kiro":
+    elif harness in ("kiro", "copilot"):
         try:
             data = json.loads(src.read_text())
         except Exception:
@@ -814,7 +841,8 @@ def _apply_mcp_config(harness: str, mcp_config: str, home: Path,
         servers = (data.get("mcpServers") or {}) if isinstance(data, dict) else {}
         servers = {k: v for k, v in servers.items() if k not in mcp_exclude}
         if servers:
-            mcp_path = home / ".kiro" / "settings" / "mcp.json"
+            mcp_path = (home / ".kiro" / "settings" / "mcp.json" if harness == "kiro"
+                        else home / ".copilot" / "mcp-config.json")
             mcp_path.parent.mkdir(parents=True, exist_ok=True)
             existing = {}
             if mcp_path.is_file():
@@ -932,8 +960,10 @@ def configuration_plan(config, harness: str) -> dict:
             "mcp_servers": entries["mcp_servers"],
             "mcp_secret_names": entries["mcp_secret_names"],
             "steering_docs": [f for f in entries["files"] if f in ("CLAUDE.md", "AGENTS.md",
-                                                                     "AGENTS.override.md")
-                              ] + [d for d in entries["dirs"] if d in ("steering", "rules")],
+                                                                     "AGENTS.override.md",
+                                                                     "copilot-instructions.md")
+                              ] + [d for d in entries["dirs"] if d in ("steering", "rules",
+                                                                       "instructions")],
             "size_bytes": entries["size_bytes"],
             "config_include": config_include,
             "config_exclude": config_exclude,
@@ -1250,6 +1280,24 @@ def authentication_plan(config, harness: str) -> dict:
             detail["requires"] = ("the provider configuration in "
                                   f"{plan['source'] or configured.home_template}/config.toml")
         return detail
+    if harness == "copilot":
+        names = [name for name in ENV_SECRETS["copilot"] if name in (configured.env or [])]
+        detail.update(
+            method="Amazon Bedrock API key",
+            explanation=(
+                "GitHub Copilot sends each model request to Amazon Bedrock with an Amazon Bedrock "
+                "API key. `multi-coding-harness-compare start` asks for it without showing it and "
+                "keeps it only in the worker's environment"
+                + (", which carries it to each AgentCore turn in the encrypted per-turn secrets "
+                   "object" if config.runtime == "agentcore" else "")
+                + "; it is never written to deploy.properties or any other file."),
+            environment=names,
+            # Whether the process running this check holds it; never the value.
+            key_present=any(os.environ.get(name) for name in names),
+            blocked=None if names else (
+                "COPILOT_ENV_PASSTHROUGH does not forward COPILOT_PROVIDER_API_KEY, so GitHub "
+                "Copilot cannot authenticate. Add it back (it is the default)."))
+        return detail
     if harness == "kiro":
         opted_in = KIRO_LOGIN_FILE in plan["secrets_opted_in"]
         host_login = _kiro_data_dir() / "data.sqlite3"
@@ -1455,14 +1503,19 @@ def collect_config_snapshot(harnesses: list[str] | None = None,
     to bake the operator's workstation configuration into the AgentCore runtime bundle
     using the installed-version option.  Only harnesses that have an existing config directory are included.
 
-    harnesses — list of harness names to collect (default: all three).
+    harnesses — list of harness names to collect (default: Claude Code, Codex and Kiro).
     config    — optional arena Config object; when provided, each harness's configured
                 config_dir (CLAUDE_CONFIG_DIR etc.) is honoured instead of only falling
                 back to environment variables and the built-in default paths.
+
+    GitHub Copilot's directory is never baked: it is copied whole, and Copilot keeps its
+    signed-in accounts and any providers.json API keys there.
     """
     requested = list(harnesses) if harnesses else ["claude", "codex", "kiro"]
     result: dict[str, Path] = {}
     for harness in requested:
+        if harness == "copilot":
+            continue
         config_dir = None
         if config is not None:
             h_cfg = getattr(config, "harnesses", {}).get(harness)

@@ -105,13 +105,16 @@ class ResolveTests(unittest.TestCase):
 
     def test_harness_values_keep_the_built_in_harness_defaults(self):
         config, _ = self.resolve("", "CLAUDE_MODEL = c1\n")
-        self.assertEqual(sorted(config.harnesses), ["claude", "codex", "kiro"])
+        self.assertEqual(sorted(config.harnesses), ["claude", "codex", "copilot", "kiro"])
+        self.assertEqual(config.harnesses["copilot"].env, ["COPILOT_PROVIDER_API_KEY"])
         self.assertEqual(config.harnesses["claude"].model, "c1")
         self.assertEqual(config.harnesses["claude"].env, ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"])
         config, _ = self.resolve('[harnesses.claude]\nenv = []\nauto_approve = false\n'
                                  '[harnesses.codex]\n[harnesses.kiro]\n', "CLAUDE_MODEL = c1\n")
         self.assertEqual((config.harnesses["claude"].model, config.harnesses["claude"].env,
                           config.harnesses["claude"].auto_approve), ("c1", [], False))
+        # A config.toml from before GitHub Copilot existed still gets its built-in settings.
+        self.assertEqual(config.harnesses["copilot"].env, ["COPILOT_PROVIDER_API_KEY"])
 
     def test_relative_paths_resolve_beside_the_properties_file(self):
         config, _ = self.resolve("", "REPOSITORY_ROOTS = projects, /abs/two\n"

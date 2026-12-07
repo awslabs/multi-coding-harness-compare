@@ -10,7 +10,7 @@ import json
 import time as _time
 
 
-_HARNESS_LABELS = {"claude": "Claude Code", "codex": "Codex", "kiro": "Kiro"}
+_HARNESS_LABELS = {"claude": "Claude Code", "codex": "Codex", "kiro": "Kiro", "copilot": "GitHub Copilot"}
 
 
 def _fmt_elapsed(seconds: float) -> str:
@@ -318,9 +318,10 @@ async def explain(config, snap: dict) -> str:
     """
     from strands import Agent
     from .evaluation import judge_model
+    from .bedrock_retry import retry_strategy as _retry_strategy
 
     model = judge_model(config)
-    agent = Agent(model=model, tools=[], callback_handler=None)
+    agent = Agent(model=model, tools=[], callback_handler=None, retry_strategy=_retry_strategy(config))
 
     recent_lines = "\n".join(
         f"[{item['kind']}] {item['text']}" for item in snap.get("recent") or []

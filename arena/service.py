@@ -9,27 +9,29 @@ from pathlib import Path
 from .config import EFFORTS, Config, highest_effort
 from .artifact_storage import ArtifactStorage, StorageError
 from .artifact_readiness import readiness, retry_gate, requires_ready_artifacts, ArtifactsNotReady
+from .plugins import plugin_store, resolve_plugins
 from .evaluation import PLANNING_STALL_SECONDS
 from .evaluation import Plan, plan_quality_issues
-from .isolation import copy_tree, immutable, tree_hash
+from .isolation import copy_tree, immutable, remove_tree, tree_hash
 from .judge_models import catalogue_fingerprint
 from .participants import MAX_SLOTS, NAMES, TOO_MANY, addressed_to, participants_of, slot_label
 from .prompts import TEMPLATE_VERSION, follow_ups, for_participant
 from .project_outputs import PROJECT_METADATA, output_marker, output_status, prepare_outputs, publish_output
-from .store import HARNESS_NAMES, TERMINAL, Store, durations, now, uid
+from .store import DEFAULT_HARNESSES, HARNESS_NAMES, TERMINAL, Store, durations, now, uid
 from .telemetry import usage_summary
 from .test_review import (DEFAULT_TEST_COVERAGE, TestCoverage, TestProposal, digest, new_review,
                          plan_digest, proposal_content_issues, requirements_digest,
                          validate_test_coverage)
 
 
-_HARNESS_PROPERTY = {"claude": "CLAUDE_MODEL", "codex": "CODEX_MODEL", "kiro": "KIRO_MODEL"}
+_HARNESS_PROPERTY = {"claude": "CLAUDE_MODEL", "codex": "CODEX_MODEL", "kiro": "KIRO_MODEL",
+                     "copilot": "COPILOT_MODEL"}
 
 
 def selected_harnesses(value, available=HARNESS_NAMES):
     """Validate before creating any records; omission preserves legacy callers."""
     if value is None:
-        value = list(available)
+        value = [h for h in DEFAULT_HARNESSES if h in available]
     if not isinstance(value, (list, tuple)) or not value:
         raise ValueError("Select at least one coding harness.")
     if any(not isinstance(h, str) or h not in available for h in value):
@@ -67,7 +69,8 @@ def selected_participants(value):
         raise ValueError(TOO_MANY)
     for slot, participant in enumerate(value, 1):
         if not isinstance(participant, dict) or participant.get("harness") not in HARNESS_NAMES:
-            raise ValueError(f"Slot {slot}: choose Claude Code, Codex or Kiro.")
+            raise ValueError(f"Slot {slot}: choose {', '.join(list(NAMES.values())[:-1])} "
+                             f"or {list(NAMES.values())[-1]}.")
         prefix = f"Slot {slot} ({NAMES[participant['harness']]}): "
         if participant.get("effort") not in (*EFFORTS, None):
             raise ValueError(prefix + f"unknown effort level {participant['effort']!r}")
@@ -258,7 +261,8 @@ class Service:
                judge_model: str | None = None, test_coverage: TestCoverage = DEFAULT_TEST_COVERAGE,
                efforts: dict | None = None, planning_model: str | None = None,
                configuration_choices: dict | None = None, harnesses: list[str] | None = None,
-               participants: list[dict] | None = None):
+               participants: list[dict] | None = None,
+               plugins: list[str] | None = None):
         if not prompt.strip():
             raise ValueError("A development task is required")
         # The harness-keyed selections apply only without slots; the API refuses both together.
@@ -312,12 +316,38 @@ class Service:
         judge = self.judge_selection(judge_model)
         planning = self.planning_selection(planning_model, judge)
         id = uid()
-        with self.storage.lock("maintenance"), self.storage.lock(id + ".execution"):
-            return self._create_comparison(id, prompt, repository, validation_plan, participants, judge,
-                                           test_coverage, planning)
+        # Fetched before the storage locks: a git fetch can take minutes, and the
+        # maintenance lock would hold up everything else meanwhile.
+        lines = self.config.plugins if plugins is None else plugins
+        manifests = self.fetch_plugins(id, lines) if lines else []
+        try:
+            with self.storage.lock("maintenance"), self.storage.lock(id + ".execution"):
+                return self._create_comparison(id, prompt, repository, validation_plan, participants, judge,
+                                               test_coverage, planning, manifests)
+        except BaseException:
+            # Plugins of a comparison that never came to exist are no one's.
+            if manifests:
+                try:
+                    self.store.get("comparison", id)
+                except KeyError:
+                    remove_tree(plugin_store(self.config.root, id))
+            raise
+
+    def fetch_plugins(self, id: str, lines: list[str]) -> list[dict]:
+        """The new comparison's plugins, fetched now into its plugin store (arena/plugins.py).
+
+        A PluginError is a ValueError, so the API answers 400 with its message; nothing else of
+        this comparison exists yet, so its folder goes with the failed fetch.
+        """
+        store = plugin_store(self.config.root, id)
+        try:
+            return resolve_plugins(lines, store)
+        except BaseException:
+            remove_tree(store.parent)
+            raise
 
     def _create_comparison(self, id, prompt, repository, validation_plan, participants, judge,
-                           test_coverage, planning):
+                           test_coverage, planning, manifests=None):
         harnesses = [participant["harness"] for participant in participants]
         at = now()
         root = self.config.root / "comparisons" / id
@@ -346,8 +376,10 @@ class Service:
             "judge": judge, "harnesses": harnesses,
             "planning": planning, "test_coverage": test_coverage,
             "specifications": [], "limits": {
-                k: getattr(self.config, k) for k in ("setup_seconds", "check_seconds",
-                                                   "max_turns", "memory", "pids", "test_fix_rounds")},
+                k: getattr(self.config, k) for k in ("setup_seconds", "check_seconds", "max_turns", "memory",
+                                                   "pids", "test_fix_rounds", "loopback_ports",
+                                                   "check_parallelism")},
+            "plugins": manifests or [],
         }
         data["test_review"] = new_review(data)
         runs = []
@@ -362,7 +394,9 @@ class Service:
                 # Per-run configuration choice applied by prepare_home.
                 # Stored explicitly so the choice is visible and immutable even
                 # if the operator later changes HARNESS_CONFIG_DEFAULT_CHOICE.
-                "configuration_choice": participant["configuration_choice"]}
+                "configuration_choice": participant["configuration_choice"],
+                # Plugins fetched at comparison creation; identical across all slots.
+                "plugins": manifests or []}
             runs.append(run)
         data["participants"] = [{"slot": run["slot"], "run_id": run["id"], **participant}
                                 for run, participant in zip(runs, participants)]
@@ -383,7 +417,11 @@ class Service:
                                            **{key: data[key] for key in ("models", "efforts") if key in data},
                                            "judge": judge, "planning": planning,
                                            "test_coverage": test_coverage,
-                                           "baseline_sha256": data["baseline_sha256"]})
+                                           "baseline_sha256": data["baseline_sha256"],
+                                           # Plugin names and pinned commits for the audit trail.
+                                           "plugins": [{"name": m["name"],
+                                                        "commit": m["source"]["commit"]}
+                                                       for m in (manifests or [])]})
         return self.store.detail(id)
 
     def publish_run_output(self, run_id: str):

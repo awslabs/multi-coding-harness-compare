@@ -196,6 +196,11 @@ def _authentication_summary(runtime: str, kiro_auth: str) -> dict:
     summary["kiro"] = ("this workstation's Kiro login, copied into each run's private HOME"
                        if kiro_auth == "copy-host-login" else
                        "no login copied; Kiro must be logged in inside its own HOME")
+    summary["copilot"] = ("Amazon Bedrock with an Amazon Bedrock API key that `start` asks for "
+                          "(hidden input) and keeps only in the worker's memory"
+                          + ("; each AgentCore turn receives it in the encrypted per-turn "
+                             "secrets object" if runtime == "agentcore" else "")
+                          + "; it is never written to deploy.properties or any other file")
     return summary
 
 
@@ -327,10 +332,19 @@ def _next_steps(runtime: str, args) -> list[dict]:
                 "note": ("A browser device flow a person has to complete. Setup already "
                          "recorded that the resulting login may be copied."),
             })
+    steps.append({
+        "why": ("GitHub Copilot reaches Amazon Bedrock models with an Amazon Bedrock API key, "
+                "which is never stored in a file."),
+        "action": "keep an Amazon Bedrock API key ready for multi-coding-harness-compare start",
+        "note": ("Create one in the Amazon Bedrock console (API keys). `start` asks for it in "
+                 "Terminal.app with hidden input, or takes it from COPILOT_PROVIDER_API_KEY in "
+                 "that shell. A person types it; never paste it into an AI assistant's "
+                 "conversation. Press Enter at the prompt to start without GitHub Copilot."),
+    })
     if runtime == "agentcore":
         if not args.deploy:
             steps.append({
-                "why": ("The three AgentCore runtimes and their execution role do not exist "
+                "why": ("The four AgentCore runtimes and their execution role do not exist "
                         "until they are provisioned. Re-run setup with --deploy to do this "
                         "in one step."),
                 "action": "multi-coding-harness-compare agentcore-deploy",
@@ -339,7 +353,7 @@ def _next_steps(runtime: str, args) -> list[dict]:
             })
         steps.append({
             "why": ("A redeploy can change the command user or the mounts underneath a working "
-                    "configuration, which otherwise surfaces as all three harnesses failing "
+                    "configuration, which otherwise surfaces as every harness failing "
                     "seconds into a comparison."),
             "action": "multi-coding-harness-compare agentcore-probe",
             "note": "Read-only. Reports the runtime user and whether each configured path is writable.",
@@ -356,7 +370,7 @@ def _deploy(config_path: Path, properties_path: Path | None = None) -> dict:
     """Provision the AgentCore runtimes using the configuration just written.
 
     Only reached with an explicit --deploy: this creates AWS resources (an IAM role,
-    S3 objects and three runtimes), which a command whose job is writing a file must
+    S3 objects and four runtimes), which a command whose job is writing a file must
     not do implicitly.
     """
     import asyncio
@@ -405,7 +419,7 @@ def add_arguments(parser):
     parser.add_argument("--deploy", action="store_true",
                         help="With --runtime=agentcore, also run agentcore-deploy and "
                              "agentcore-probe. Creates AWS resources: an IAM execution role, S3 "
-                             "objects and three AgentCore runtimes.")
+                             "objects and four AgentCore runtimes.")
     parser.add_argument("--kiro-auth", choices=KIRO_CHOICES,
                         help="copy-host-login: copy this workstation's Kiro login into each run's "
                              "private HOME. login-in-home: copy nothing; log in inside Kiro's own HOME. "

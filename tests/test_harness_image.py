@@ -777,7 +777,7 @@ class PlanTests(unittest.TestCase):
             result = plan(cfg, None, {})
         self.assertIn("token", result)
         self.assertIn("harnesses", result)
-        self.assertEqual(len(result["harnesses"]), 3)
+        self.assertEqual(len(result["harnesses"]), 4)
 
     def test_plan_harnesses_subset(self):
         from harness_image.deploy import DeployConfig, plan
@@ -1197,7 +1197,7 @@ class PropsForwardingTests(unittest.TestCase):
 
         cfg = DeployConfig(transfer_s3_uri="s3://b/p/", region="us-east-1")
         props = {"CLAUDE_HARNESS_VERSION": "2.1.327", "CODEX_HARNESS_VERSION": "0.170.0",
-                 "KIRO_HARNESS_VERSION": "3.5.0"}
+                 "KIRO_HARNESS_VERSION": "3.5.0", "COPILOT_HARNESS_VERSION": "1.0.115"}
         asked = {}
 
         def _mock_resolve(harness, source, version, *_, **__):
@@ -1207,9 +1207,10 @@ class PropsForwardingTests(unittest.TestCase):
         with patch("harness_image.deploy.resolve", side_effect=_mock_resolve):
             result = asyncio.run(deploy(cfg, props=props, dry_run=True))
         self.assertEqual(asked, {"claude": ("pinned", "2.1.327"), "codex": ("pinned", "0.170.0"),
-                                 "kiro": ("pinned", "3.5.0")})
+                                 "kiro": ("pinned", "3.5.0"), "copilot": ("pinned", "1.0.115")})
         self.assertEqual({h: v["version"] for h, v in result["harnesses"].items()},
-                         {"claude": "2.1.327", "codex": "0.170.0", "kiro": "3.5.0"})
+                         {"claude": "2.1.327", "codex": "0.170.0", "kiro": "3.5.0",
+                          "copilot": "1.0.115"})
 
     def test_shim_deploy_forwards_props_to_hi_deploy(self):
         """arena.agentcore_provision.deploy() must forward props to harness_image.deploy()."""

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bundle building for AgentCore Runtime deployment packages.
 
-Builds the deployment_package.zip for each harness (claude / codex / kiro).
+Builds the deployment_package.zip for each harness (claude / codex / kiro / copilot).
 The bundle contains:
   main.py         — health-check HTTP server (AgentCore readiness contract)
   <python deps>   — boto3, mcp, and optionally claude-agent-sdk
@@ -181,6 +181,42 @@ def _extract_kiro(tools_bin: Path, version: str,
         tmp_path.unlink(missing_ok=True)
 
 
+# Files kept from the @github/copilot-linux-arm64 npm package: the native CLI and its licences.
+_COPILOT_FILES = ("copilot", "LICENSE.md", "QuickJS.LICENSE.txt", "rquickjs.LICENSE.txt")
+
+
+def _fetch_copilot(tools_bin: Path, version: str, uri: str = "",
+                   expected_integrity: str | None = None) -> None:
+    """Download the GitHub Copilot CLI linux-arm64 npm package and keep its binary.
+
+    *uri* is the resolved tarball (the npm registry's, or COPILOT_DOWNLOAD_URL's). The
+    bytes are verified against *expected_integrity* (the registry's published sha512, or
+    the sha256 recorded at approval time) before anything is extracted.
+    """
+    from .sources import verify_integrity as _verify_integrity
+    tools_bin.mkdir(parents=True, exist_ok=True)
+    uri = uri or (f"{_v.COPILOT_NPM_REGISTRY}/{_v.COPILOT_NPM_PACKAGE}/-/"
+                  f"{_v.COPILOT_NPM_PACKAGE.rpartition('/')[2]}-{version}.tgz")
+    log.info("downloading GitHub Copilot CLI %s (~150 MB) ...", version)
+    with _trusted_opener(_DEFAULT_TRUSTED_HOSTS).open(uri, timeout=300) as resp:  # noqa: S310 — https-only, redirect-validated
+        data = resp.read()
+    if expected_integrity:
+        _verify_integrity("copilot", data, expected_integrity)
+    extracted = []
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+        for member in tf.getmembers():
+            parts = PurePosixPath(member.name).parts
+            if (len(parts) == 2 and parts[0] == "package" and parts[1] in _COPILOT_FILES
+                    and member.isfile()):
+                dst = tools_bin / parts[1]
+                dst.write_bytes(tf.extractfile(member).read())
+                dst.chmod(0o755 if parts[1] == "copilot" else 0o644)
+                extracted.append(parts[1])
+    if "copilot" not in extracted:
+        raise RuntimeError(f"No package/copilot binary in {uri}")
+    log.info("copilot files extracted: %s", extracted)
+
+
 def _set_permissions(root: Path) -> None:
     """644 for files, 755 for dirs and known executables."""
     for item in root.rglob("*"):
@@ -217,6 +253,7 @@ def build_bundle(
     config_snapshot_dir: Path | None = None,
     uv: str | None = None,
     expected_integrity: str | None = None,
+    uri: str = "",
 ) -> tuple[Path, dict | None]:
     """Build deployment_package.zip for *harness* inside tmp_dir.
 
@@ -226,7 +263,8 @@ def build_bundle(
 
     version and package come from sources.resolve() (the plan): the harness version and
     what the bundle installs for it — claude-agent-sdk==X for Claude,
-    @openai/codex@V-linux-arm64 for Codex; Kiro downloads its CDN zip for version.
+    @openai/codex@V-linux-arm64 for Codex; Kiro downloads its CDN zip for version, and
+    GitHub Copilot the @github/copilot-linux-arm64 tarball at *uri* (the plan's).
     kiro_url_template overrides the Kiro CDN URL template.
     config_snapshot_dir: when set, its contents are copied into
     harness-config/<harness>/ inside the bundle (workstation-config baking).
@@ -256,6 +294,9 @@ def build_bundle(
         log.info("[%s] fetching kiro %s ...", harness, version)
         _extract_kiro(tools_dir, version, kiro_url_template,
                       expected_integrity=expected_integrity)
+    elif harness == "copilot":
+        log.info("[%s] fetching GitHub Copilot CLI %s ...", harness, version)
+        _fetch_copilot(tools_dir, version, uri, expected_integrity=expected_integrity)
     # claude: the wheel ships the binary at claude_agent_sdk/_bundled/claude; nothing extra
 
     # Workstation-config baking

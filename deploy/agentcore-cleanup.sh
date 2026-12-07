@@ -27,7 +27,7 @@
 #   3   Approval required (plan token printed in JSON)
 #
 # What is deleted:
-#   - Custom AgentCore runtime endpoints, then the runtimes (claude/codex/kiro);
+#   - Custom AgentCore runtime endpoints, then the runtimes (claude/codex/kiro/copilot);
 #     AgentCore removes each runtime's DEFAULT endpoint with it
 #   - Workload identities auto-created per runtime
 #   - CloudWatch log groups under /aws/bedrock-agentcore/runtimes/<id>

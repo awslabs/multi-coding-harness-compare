@@ -60,10 +60,10 @@ class JUnitReportTests(unittest.IsolatedAsyncioTestCase):
             excluded_groups={group: "No approved scenarios." for group in ("candidate", "project", "regression")})
 
     async def run_check(self, code, log, xml):
-        async def execute(name, execution, acceptance, regression, command, cancellation=None):
+        async def execute(name, execution, acceptance, regression, command, cancellation=None, root=None, **_):
             if name.startswith("arena-prepare-"):
                 return 0, "tools ready", ""
-            (execution.parent / "reports/behavior.xml").write_text(xml)
+            ((root or execution.parent) / "reports/behavior.xml").write_text(xml)
             return code, log, ""
 
         with patch("arena.native_sandbox.Native.check", new=AsyncMock(return_value={})), \

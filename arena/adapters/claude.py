@@ -7,10 +7,14 @@ import re
 import warnings
 
 from arena.bridge import ROOT, ask, atomic_json
-from .common import BRIDGE_SERVER, HarnessTurnError, emit
+from .common import BRIDGE_SERVER, HarnessTurnError, emit, without_inline_files
 
 # The app's clarification tools: the run's channel to the user.
 ARENA_TOOLS = ("mcp__arena__ask_user", "mcp__arena__ready", "mcp__arena__shared_specification")
+# The largest single message accepted from Claude Code. A file it reads arrives inline: an
+# image or PDF as base64, in both the tool result and tool_use_result. The SDK's default
+# (1 MiB) ended a turn on its first full-page screenshot.
+MESSAGE_LIMIT = 64 * 1024 * 1024
 
 
 class ClaudeAdapter:
@@ -91,12 +95,16 @@ class ClaudeAdapter:
         from claude_agent_sdk import (CanUseToolShadowedWarning, ClaudeSDKClient, ClaudeAgentOptions,
                                       ResultMessage, SystemMessage)
         config = self.turn["config"]
+        plugin_entries = self.turn.get("plugins") or []
         options = ClaudeAgentOptions(
             cli_path=os.environ.get("MCHC_CLAUDE_CLI") or config.get("cli_path"),
             cwd=self.turn.get("workspace", "/workspace"), model=config.get("model"), resume=self.turn.get("session_id"),
             system_prompt={"type": "preset", "preset": "claude_code"},
             setting_sources=["user", "project", "local"],
             mcp_servers={**config.get("mcp_servers", {}), "arena": BRIDGE_SERVER},
+            # Plugins are pre-installed in the run HOME; Claude Code loads each plugin
+            # directory for its skills, commands, agents, hooks and MCP servers.
+            plugins=[{"type": "local", "path": p["path"]} for p in plugin_entries],
             # Auto mode: Claude Code's classifier allows routine actions and blocks risky
             # ones itself, and only what it escalates reaches permission(). With a model
             # that has no auto mode, Claude Code starts in default (Manual) mode instead.
@@ -105,7 +113,7 @@ class ClaudeAdapter:
             # tools run without a classifier call or an approval card.
             allowed_tools=list(ARENA_TOOLS),
             max_turns=self.turn["max_turns"], include_partial_messages=True,
-            effort=config.get("effort"),
+            effort=config.get("effort"), max_buffer_size=MESSAGE_LIMIT,
         )
         # Allowing the arena tools outright is intended; the SDK's notice that
         # can_use_tool will not see them would add a diagnostic line to every run.
@@ -116,14 +124,15 @@ class ClaudeAdapter:
                               "interface": "ClaudeSDKClient", "model_requested": config.get("model"),
                               "effort_requested": config.get("effort"),
                               "permission_mode_requested": options.permission_mode,
-                              "settings": options.setting_sources})
+                              "settings": options.setting_sources,
+                              "plugins_requested": [p["name"] for p in plugin_entries]})
         async with ClaudeSDKClient(options=options) as client:
             self.client = client
             await self.wait_for_bridge(client)
             await client.query(self.turn["prompt"])
             complete = False
             async for message in client.receive_response():
-                data = dataclasses.asdict(message)
+                data = without_inline_files(dataclasses.asdict(message))
                 emit("native", {"message_type": type(message).__name__, **data})
                 if isinstance(message, SystemMessage) and message.subtype in ("init", "status"):
                     # init carries the mode the session started in; status reports each change.
@@ -132,6 +141,13 @@ class ClaudeAdapter:
                     session_id = message.data["session_id"]
                     emit("session", {"session_id": session_id, "model": message.data.get("model")})
                     emit("capabilities", message.data)
+                    # Emit a diagnostic for any plugin that did not load.
+                    if plugin_entries:
+                        loaded_plugins = {p.get("name") for p in
+                                          (message.data.get("plugins") or [])}
+                        for p in plugin_entries:
+                            if p["name"] not in loaded_plugins:
+                                emit("diagnostic", {"text": f"Plugin {p['name']!r} was requested but did not appear in Claude Code's init data; it may not have loaded."})
                 for block in getattr(message, "content", []):
                     if getattr(block, "text", None):
                         emit("text", {"text": block.text})

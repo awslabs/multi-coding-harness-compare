@@ -282,11 +282,18 @@ class PreflightAgentcoreNamingTests(unittest.TestCase):
         pf.agentcore(session, None)
         return {c["id"]: c for c in pf.checks}
 
-    def test_shared_expects_three_plain_names(self):
+    def test_shared_expects_four_plain_names(self):
+        config = self._make_config()
+        session = self._make_session(["mchc_claude", "mchc_codex", "mchc_kiro", "mchc_copilot"])
+        checks = self._run_agentcore_check(config, session)
+        self.assertEqual(checks["agentcore-runtimes"]["status"], "pass")
+
+    def test_shared_reports_a_missing_copilot_runtime(self):
         config = self._make_config()
         session = self._make_session(["mchc_claude", "mchc_codex", "mchc_kiro"])
         checks = self._run_agentcore_check(config, session)
-        self.assertEqual(checks["agentcore-runtimes"]["status"], "pass")
+        self.assertEqual(checks["agentcore-runtimes"]["status"], "fail")
+        self.assertIn("mchc_copilot", checks["agentcore-runtimes"]["detail"])
 
     def test_shared_reports_missing_names(self):
         config = self._make_config()
@@ -301,6 +308,7 @@ class PreflightAgentcoreNamingTests(unittest.TestCase):
             "mchc_claude_alice",
             "mchc_codex_alice",
             "mchc_kiro_alice",
+            "mchc_copilot_alice",
         ])
         checks = self._run_agentcore_check(config, session)
         self.assertEqual(checks["agentcore-runtimes"]["status"], "pass")
@@ -331,6 +339,7 @@ class PreflightAgentcoreNamingTests(unittest.TestCase):
             "mchc_claude_my_team",
             "mchc_codex_my_team",
             "mchc_kiro_my_team",
+            "mchc_copilot_my_team",
         ])
         checks = self._run_agentcore_check(config, session)
         self.assertEqual(checks["agentcore-runtimes"]["status"], "pass")

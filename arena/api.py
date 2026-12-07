@@ -6,18 +6,19 @@ import time
 import secrets
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse, Response
 from .artifact_storage import StorageError
 from .artifact_readiness import ArtifactsNotReady, readiness
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator, model_validator
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from .config import EFFORTS, load_config
 from .participants import MAX_SLOTS, TOO_MANY
+from .plugins import MAX_SOURCES, PluginError, parse_sources
 from .service import Service
 from .auth import access_token
 from .models import ModelCatalogue
@@ -29,11 +30,15 @@ from . import run_status as _run_status
 _CONFIG_CHOICES = Literal["default", "overrides", "none"]
 
 
+# Every harness a slot may run; HARNESS_NAMES in store.py lists the same names.
+HarnessName = Literal["claude", "codex", "kiro", "copilot"]
+
+
 class ParticipantIn(BaseModel):
     """One comparison slot; OFF slots are simply not sent."""
     model_config = ConfigDict(extra="forbid")
 
-    harness: Literal["claude", "codex", "kiro"]
+    harness: HarnessName
     model_id: str | None = None
     effort: Literal[EFFORTS] | None = None
     configuration_choice: _CONFIG_CHOICES | None = None
@@ -49,19 +54,35 @@ class ParticipantIn(BaseModel):
 class Submission(BaseModel):
     prompt: str = Field(min_length=1, max_length=100_000)
     repository: str | None = None
-    harnesses: list[Literal["claude", "codex", "kiro"]] = Field(
+    harnesses: list[HarnessName] = Field(
         default_factory=lambda: ["claude", "codex", "kiro"], min_length=1, max_length=3)
     validation_plan: dict | None = None
-    models: dict[Literal["claude", "codex", "kiro"], str | None] = Field(default_factory=dict)
-    efforts: dict[Literal["claude", "codex", "kiro"], Literal[EFFORTS] | None] = Field(default_factory=dict)
+    models: dict[HarnessName, str | None] = Field(default_factory=dict)
+    efforts: dict[HarnessName, Literal[EFFORTS] | None] = Field(default_factory=dict)
     judge_model: str | None = Field(default=None, min_length=1, max_length=2048)
     planning_model: str | None = Field(default=None, min_length=1, max_length=2048)
     test_coverage: TestCoverage = DEFAULT_TEST_COVERAGE
     # Per-harness configuration choice: "default" | "overrides" | "none"
-    configuration_choices: dict[Literal["claude", "codex", "kiro"], _CONFIG_CHOICES] = Field(
+    configuration_choices: dict[HarnessName, _CONFIG_CHOICES] = Field(
         default_factory=dict)
     # Comparison slots in order; replaces the four harness-keyed fields above.
     participants: list[ParticipantIn] | None = Field(default=None, min_length=1)
+    # Plugin lines for this comparison (arena/plugins.py): None takes PLUGINS from
+    # deploy.properties, [] takes none. Checked here; fetched when the comparison is created.
+    plugins: list[Annotated[str, StringConstraints(strip_whitespace=True, max_length=2048)]] | None = Field(
+        default=None, max_length=MAX_SOURCES)
+
+    @field_validator("plugins")
+    @classmethod
+    def plugin_lines(cls, value):
+        if value is None:
+            return None
+        lines = [line for line in value if line]
+        try:
+            parse_sources(lines)
+        except PluginError as error:
+            raise ValueError(str(error)) from None
+        return lines
 
     @field_validator("participants", mode="before")
     @classmethod
@@ -90,7 +111,7 @@ class Answer(BaseModel):
 class Revision(BaseModel):
     text: str = Field(min_length=1, max_length=100_000)
     validation_plan: dict | None = None
-    harnesses: list[Literal["claude", "codex", "kiro"]] | None = Field(
+    harnesses: list[HarnessName] | None = Field(
         default=None, min_length=1, max_length=3)
     # Run IDs of the comparison's slots that receive this follow-up.
     participant_ids: list[str] | None = Field(default=None, min_length=1, max_length=MAX_SLOTS)
@@ -176,7 +197,7 @@ def create_app() -> FastAPI:
         await catalogue.close()
         await judge_catalogue.close()
 
-    app = FastAPI(title="multi-coding-harness-compare", version="1.4.0", lifespan=lifespan)
+    app = FastAPI(title="multi-coding-harness-compare", version="1.5.0", lifespan=lifespan)
     app.state.service = service
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
     static = Path(__file__).parent / "static"
@@ -270,7 +291,8 @@ def create_app() -> FastAPI:
                                        "effort": config.planning_effort,
                                        "max_output_tokens": config.planning_max_tokens,
                                        "timeout_seconds": None},
-                "planning_requires_claude": bool(config.planning_effort)}
+                "planning_requires_claude": bool(config.planning_effort),
+                "plugins": config.plugins}
 
     @app.post("/api/artifacts/recover")
     def recover_artifacts():
@@ -329,7 +351,8 @@ def create_app() -> FastAPI:
         return await asyncio.to_thread(service.create, data.prompt, data.repository,
                                        data.validation_plan, data.models, data.judge_model, data.test_coverage,
                                        data.efforts, data.planning_model,
-                                       data.configuration_choices or {}, data.harnesses, participants)
+                                       data.configuration_choices or {}, data.harnesses, participants,
+                                       data.plugins)
 
     @app.get("/api/comparisons/{id}")
     def detail(id: str):

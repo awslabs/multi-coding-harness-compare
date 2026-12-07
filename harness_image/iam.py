@@ -516,7 +516,8 @@ def validate_runtime_name_prefix(prefix: str) -> None:
     The prefix must:
     - Start with a letter ([A-Za-z])
     - Contain only letters, digits, and underscores ([A-Za-z0-9_]) — no hyphens
-    - Be short enough that <prefix>_claude fits within 48 characters
+    - Be short enough that <prefix>_<harness> fits within 48 characters for every harness
+      (the longest is <prefix>_copilot)
 
     Raises ValueError with a corrective suggestion on failure so the caller can
     surface a clear message before writing the value or making any AWS API call.
@@ -533,12 +534,15 @@ def validate_runtime_name_prefix(prefix: str) -> None:
             f"must match [A-Za-z][A-Za-z0-9_]* (letters, digits, underscores only — no hyphens). "
             f"Suggestion: use underscores instead of hyphens, e.g. {suggestion!r}"
         )
-    # Check that the longest derived name (prefix + "_claude") fits within 48 characters
-    longest = f"{prefix}_claude"
+    # Check that the longest derived name (prefix + "_" + the longest harness name) fits
+    # within 48 characters.
+    from .versions import HARNESSES
+    harness = max(HARNESSES, key=len)
+    longest = f"{prefix}_{harness}"
     if len(longest) > _AGENTCORE_MAX_LEN:
         raise ValueError(
             f"AGENTCORE_RUNTIME_NAME_PREFIX {prefix!r} is too long: "
-            f"{prefix!r}_claude would be {len(longest)} characters "
+            f"{prefix!r}_{harness} would be {len(longest)} characters "
             f"(AgentCore limit is {_AGENTCORE_MAX_LEN}); shorten the prefix"
         )
 

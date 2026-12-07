@@ -14,7 +14,7 @@ Flags
 -----
 --properties PATH     deploy.properties file (default: deploy.properties)
 --debug               Verbose logging (applies to all subcommands)
---harness HARNESS     Include this harness (may be repeated; default: all three)
+--harness HARNESS     Include this harness (may be repeated; default: all four)
 --approve TOKEN       Required for non-pinned source strategies (see plan output)
                       Also used by cleanup to supply a consent token.
 --include-artifacts   Delete comparison archives from ARTIFACT_S3_URI (cleanup)

@@ -239,6 +239,23 @@ class StorageTests(unittest.TestCase):
         self.assertEqual([p.exists() for p in rebuilt], [False, False, False])
         self.assertEqual([p.read_text() for p in kept], ['{"passed": 8}', "kept", "project-wheel"])
 
+    def test_what_project_installs_download_for_checks_is_rebuilt_not_archived(self):
+        check = "specifications/1/test-evidence/r/0-abc123/evidence/"
+        self.write(check + "home/.verification-python/pyvenv.cfg", "home = /usr/bin")
+        rebuilt = [self.write(check + name, "DOWNLOADED") for name in (
+            "home/.cache/uv/wheels/botocore.whl", "home/.npm/_cacache/index", "home/.local/share/uv/python/cpython",
+            "home/Library/Caches/ms-playwright/chromium", "checkout/app/.venv/lib/site.py",
+            "checkout/web/node_modules/left-pad/index.js", "package-preparation/app/uv.lock")]
+        kept = [self.write(check + "checkout/app/main.py", "print('kept')"),
+                self.write(check + "home/.local/share/kiro-cli/notes", "kept"),
+                # Outside a check folder, a project's own environment is not this rule's to drop.
+                self.write("runs/r/workspace/node_modules/own/index.js", "kept")]
+        self.archive()
+        self.assertFalse(any(b"DOWNLOADED" in v for v in self.s3.objects.values()))
+        self.storage.restore("comparison")
+        self.assertEqual([p.exists() for p in rebuilt], [False] * len(rebuilt))
+        self.assertEqual([p.read_text() for p in kept], ["print('kept')", "kept", "kept"])
+
     def test_internal_symlink_round_trip_and_traversal_refused(self):
         (self.root / "linked.py").symlink_to("baseline/main.py")
         self.archive()
@@ -246,6 +263,20 @@ class StorageTests(unittest.TestCase):
         self.assertEqual(os.readlink(self.root / "linked.py"), "baseline/main.py")
         with self.assertRaises(StorageError):
             self.storage.read_file("comparison", self.root / "../arena.sqlite3")
+
+    def test_a_link_that_loops_is_left_out_instead_of_failing_the_archive(self):
+        # On this case-insensitive disk a Linux alias N/NAME -> ../n/name points to itself;
+        # failing here blocked every later comparison.
+        kept = self.write("runs/r/workspace/app.py", "print('ok')")
+        loop = self.root / "runs/r/home/terminfo/loop"
+        loop.parent.mkdir(parents=True)
+        loop.symlink_to("loop")
+        self.archive()
+        entries = {e["name"]: e for e in self.storage.manifest("comparison")["entries"]}
+        self.assertEqual(entries["runs/r/home/terminfo/loop"]["type"], "ephemeral")
+        self.storage.restore("comparison")
+        self.assertEqual(kept.read_text(), "print('ok')")
+        self.assertFalse(loop.is_symlink())
 
     def test_manifest_path_escape_refused_even_with_updated_index_digest(self):
         state = self.archive()
@@ -411,6 +442,23 @@ class WorkerStorageTests(unittest.IsolatedAsyncioTestCase):
         await self.worker.stored_operation(self.id, resumed)
         self.assertEqual(self.worker.store.get("comparison", self.id)["status"], "incomplete")
         self.assertFalse(self.root.exists())
+
+    async def test_archiving_discards_a_half_unpacked_transfer_and_keeps_the_run(self):
+        run = self.c["runs"][0]
+        root = self.worker.run_root(run)
+        (root / "workspace").mkdir(parents=True)
+        (root / "workspace/main.py").write_text("implementation")
+        leftover = root / "workspace.incoming" / "home" / ".local" / "terminfo"
+        leftover.mkdir(parents=True)
+        (leftover / "entry").write_text("partial")
+        (leftover / "entry").chmod(0o444)
+        (leftover / "alias").symlink_to("alias")
+        self.worker.finish_state(self.id, "interrupted")
+        self.worker.archive_comparison(self.id)
+        names = {e["name"] for e in self.worker.storage.manifest(self.id)["entries"]}
+        self.assertFalse(any("workspace.incoming" in n for n in names))
+        self.assertTrue(any(n.endswith("/workspace/main.py") for n in names))
+        self.assertEqual(self.worker.store.get("comparison", self.id)["status"], "interrupted")
 
     async def test_prior_leftovers_uploaded_before_next_operation(self):
         old = self.service.create("Prior comparison")

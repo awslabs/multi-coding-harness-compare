@@ -30,7 +30,9 @@ def _dumps(obj) -> str:
 
 TERMINAL = {"blocked", "failed", "cancelled", "limit_exhausted", "interrupted",
             "verified_complete", "evaluated_failed", "evaluated_incomplete"}
-HARNESS_NAMES = ("claude", "codex", "kiro")
+HARNESS_NAMES = ("claude", "codex", "kiro", "copilot")
+# A comparison that names no harnesses gets these, one per slot (at most MAX_SLOTS).
+DEFAULT_HARNESSES = ("claude", "codex", "kiro")
 COMPARISON_PHASE_PRIORITY = ("developing", "evaluating", "clarifying", "setup", "planning",
                              "testing", "reviewing_tests",
                              "waiting_test_review", "waiting_user", "waiting_approval")

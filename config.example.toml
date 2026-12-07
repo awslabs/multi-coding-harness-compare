@@ -18,11 +18,13 @@ setup_seconds = 180
 check_seconds = 180
 max_turns = 80
 # Test-stage settings (harness-written-tests flow, planning_model required).
-test_fix_rounds = 2        # app-driven follow-up turns after the write turn.
+test_fix_rounds = 5        # app-driven follow-up turns after the write turn.
 memory = "2g"
 pids = 256
-max_parallel_comparisons = 10 # each comparison still runs all three harnesses concurrently
-native_port_start = 20000 # eight distinct TCP loopback ports allocated per run
+max_parallel_comparisons = 10 # each comparison still runs all of its slots concurrently
+loopback_ports = "8000-9000" # local ports for sandboxed servers: any free one in a check, eight per native run
+check_parallelism = 5      # checks graded at once on this Mac (1-32), each in its own copy and port block;
+                           # one that fails beside others runs again alone. 1 = one check at a time.
 harness_config_size_cap_mb = 50 # maximum MB of non-secret harness config copied from defaults
 native_read_roots = [] # explicit read-only directories for extra trusted tool installations
 # Leaving JUDGE_MODEL unset is a working configuration, but a degraded one: relevance
@@ -31,6 +33,12 @@ native_read_roots = [] # explicit read-only directories for extra trusted tool i
 # and scores stay incomplete. `multi-coding-harness-compare doctor` reports this as a named limitation.
 judge_seconds = 300 # Deadline per scoring attempt, including the Bedrock response.
 judge_max_attempts = 2 # Retry timeouts and transient provider/network failures only.
+# Bedrock inference retry policy (applies to all application-side model calls).
+# Full-jitter exponential backoff: each wait is uniform in [0, min(max, base*2^n)].
+# Boto-level retries are disabled on inference clients; this is the only retry layer.
+# bedrock_retry_attempts = 6   # total attempts (1 = no retries); range 1–12
+# bedrock_retry_base_seconds = 4.0  # base delay (ceiling for first retry); range 0–60 s
+# bedrock_retry_max_seconds = 120.0 # hard cap on delay ceiling; range 0–600 s
 # PLANNING_MODEL optionally sets an independent planner; otherwise planning uses the judge.
 planning_effort = "highest" # highest level the planning model supports — max for current Claude models; or pin a level; omit for non-Claude planners.
 planning_max_tokens = 100000 # Output ceiling per planning response; one bounded continuation is allowed.
@@ -82,7 +90,7 @@ session_activation = true               # invoke the runtime once before first c
 
 # Without home_template, each harness's non-secret configuration is read from the
 # directory its own CLI uses on this operating system — $CLAUDE_CONFIG_DIR or ~/.claude,
-# $CODEX_HOME or ~/.codex, ~/.local/share/kiro-cli — so no absolute paths are needed to
+# $CODEX_HOME or ~/.codex, ~/.local/share/kiro-cli, $COPILOT_HOME or ~/.copilot — so no absolute paths are needed to
 # move this checkout to another workstation. A login is never copied from there unless
 # it is named in refresh_files below. `multi-coding-harness-compare doctor` prints what each harness will
 # actually use and which secrets it is withholding.
@@ -123,3 +131,11 @@ env = []
 # nothing — run `kiro-cli login` with HOME set to a dedicated directory and set
 # KIRO_HOME_TEMPLATE to it.
 # agent = "YOUR_CONFIGURED_AGENT"
+
+[harnesses.copilot]
+# GitHub Copilot sends model requests to Amazon Bedrock with an Amazon Bedrock API key in
+# COPILOT_PROVIDER_API_KEY. `multi-coding-harness-compare start` asks for it (hidden input)
+# and keeps it only in the worker's environment; it is never written to a file. Model, mode
+# (COPILOT_MODE, default autopilot) and the Bedrock endpoint come from deploy.properties.
+env = ["COPILOT_PROVIDER_API_KEY"]
+# agent = "YOUR_CUSTOM_AGENT"

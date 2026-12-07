@@ -174,6 +174,10 @@ def _home_member(info):
     # Regenerable caches and scratch; codex's tmp/arg0 also holds absolute symlinks.
     if ".cache" in parts or "tmp" in parts:
         return None
+    # The Pythons and tools uv installs, rebuilt on demand. A Python's terminfo also holds
+    # names that differ only in case (N/NAME -> ../n/name), which loop on the host's disk.
+    if "/.local/share/uv/" in f"/{info.name}/":
+        return None
     # tarfile's data filter rejects links to absolute paths, which would fail the whole
     # extraction on the host. Session state never depends on them.
     if (info.issym() or info.islnk()) and info.linkname.startswith("/"):
@@ -226,21 +230,23 @@ def _result_archive(workspace: Path, home: Path, read_only: bool) -> bytes | Non
     return buf.getvalue()
 
 
-def _fetch_and_install_secrets(job: dict, home: Path, region: str) -> None:
+def _fetch_and_install_secrets(job: dict, home: Path, region: str) -> dict:
     """Download the per-turn secrets object, write files into HOME (0600), and delete it.
 
     Called before the harness child process starts so credentials are in place
     at startup.  Content is never logged; only the S3 coordinates appear in notes.
     If deletion fails the turn still proceeds; the host will log a warning and
-    doctor can list leftover objects.
+    doctor can list leftover objects. Returns the environment credentials the object
+    carries, which go to the harness process only and are never written to disk.
     """
     secrets = job.get("secrets")
+    env: dict = {}
     if not secrets:
-        return
+        return env
     bucket = secrets.get("bucket")
     key = secrets.get("key")
     if not bucket or not key:
-        return
+        return env
     try:
         sys.path.insert(0, "/var/task")
         import boto3
@@ -257,6 +263,7 @@ def _fetch_and_install_secrets(job: dict, home: Path, region: str) -> None:
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_bytes(base64.b64decode(encoded))
             dst.chmod(0o600)
+        env = {str(name): str(value) for name, value in (payload.get("env") or {}).items()}
         # Delete all versions immediately so the object is not readable by another
         # turn's microVM or another user's execution role.
         try:
@@ -276,6 +283,7 @@ def _fetch_and_install_secrets(job: dict, home: Path, region: str) -> None:
             _emit("note", text=f"secrets: version deletion warning: {type(del_exc).__name__}")
     except Exception as exc:
         _emit("note", text=f"secrets: fetch failed: {type(exc).__name__}")
+    return env
 
 
 def _resolve_tools(job: dict, home_bin: Path) -> tuple[str | None, dict]:
@@ -348,6 +356,25 @@ def _resolve_tools(job: dict, home_bin: Path) -> tuple[str | None, dict]:
             if tool_dir and (Path(tool_dir) / "kiro-cli").exists():
                 return _link_kiro(Path(tool_dir))
 
+    elif harness == "copilot":
+        # The @github/copilot-linux-arm64 binary, vendored at tools/copilot/copilot, or
+        # staged in S3 when the bundle would exceed the package ceilings.
+        def _link_copilot(directory: Path):
+            extra["MCHC_COPILOT_CLI"] = str(directory / "copilot")
+            _symlink(directory / "copilot", "copilot")
+            return str(directory), extra
+
+        vendored = Path("/var/task/tools/copilot")
+        if (vendored / "copilot").exists():
+            return _link_copilot(vendored)
+        stage = job.get("tools_stage")
+        if stage:
+            tool_dir = _ensure_staged_tools(
+                dict(stage, name="copilot", cache_root=job.get("cache_root"),
+                     cache_fallback=job.get("cache_fallback")), home_bin)
+            if tool_dir and (Path(tool_dir) / "copilot").exists():
+                return _link_copilot(Path(tool_dir))
+
     return None, extra
 
 
@@ -415,8 +442,9 @@ def main(jobdir_str):
     env.update(env_extra)
 
     # Install secrets into HOME before the harness starts.
-    # Secrets are fetched from a dedicated S3 object and never travel in the job tarball.
-    _fetch_and_install_secrets(job, home, region)
+    # Secrets are fetched from a dedicated S3 object and never travel in the job tarball;
+    # environment credentials among them reach only the harness process.
+    env.update(_fetch_and_install_secrets(job, home, region))
 
     if read_only:
         for root_p, dirs, files in os.walk(str(workspace)):

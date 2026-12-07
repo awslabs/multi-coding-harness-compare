@@ -86,7 +86,8 @@ KEYS = (
     Key("AGENTCORE_RUNTIME_NAME_PREFIX", ("agentcore.runtime_name_prefix",),
         kind="agentcore_prefix",
         redeploy="agentcore-deploy creates <prefix>_<harness> runtimes; old ones are left in place",
-        doc="Runtimes are named and discovered as <prefix>_claude, <prefix>_codex, <prefix>_kiro. "
+        doc="Runtimes are named and discovered as <prefix>_claude, <prefix>_codex, <prefix>_kiro, "
+            "<prefix>_copilot. "
             "Characters: [A-Za-z][A-Za-z0-9_]* (letters, digits, underscores — no hyphens)."),
     Key("AGENTCORE_APPLICATION_TAG", ("agentcore.application_tag",),
         redeploy="agentcore-deploy updates runtime descriptions; the tag applies to resources created afterwards",
@@ -116,15 +117,34 @@ KEYS = (
     Key("CLAUDE_MODEL", ("harnesses.claude.model",), doc="Default Claude Code model."),
     Key("CODEX_MODEL", ("harnesses.codex.model",), doc="Default Codex model."),
     Key("KIRO_MODEL", ("harnesses.kiro.model",), doc="Default Kiro model."),
+    Key("COPILOT_MODEL", ("harnesses.copilot.model",),
+        doc="Default GitHub Copilot model: a Bedrock inference profile or model ID of any model Bedrock "
+            "serves through the Anthropic Messages API (Claude) or an OpenAI-compatible API, for "
+            "example us.anthropic.claude-sonnet-5-5, us.openai.gpt-5.6-sol or "
+            "qwen.qwen3-coder-480b-a35b-v1:0. Copilot has no model of its own on Bedrock, so a slot "
+            "without a model needs this."),
+    Key("COPILOT_MODE", ("harnesses.copilot.mode",), kind="copilot_mode",
+        doc="autopilot (default) | agent. autopilot: Copilot approves its own tool use and works "
+            "until the task is done; agent: its permission prompts follow AUTO_APPROVE."),
+    Key("COPILOT_PROVIDER_BASE_URL", ("harnesses.copilot.provider",),
+        doc="Optional. One endpoint for every GitHub Copilot model request (its "
+            "COPILOT_PROVIDER_BASE_URL), such as a gateway. Unset, each model goes to the Bedrock "
+            "runtime in AWS_REGION at the API that serves it: "
+            "https://bedrock-runtime.<AWS_REGION>.amazonaws.com/anthropic (Anthropic Messages API) "
+            "for Claude, .../openai/v1 (OpenAI Responses or Chat Completions API) for the others."),
     Key("CLAUDE_CLI_PATH", ("harnesses.claude.cli_path",), kind="path", doc="Claude Code CLI on this machine."),
     Key("CODEX_CLI_PATH", ("harnesses.codex.cli_path",), kind="path", doc="Codex CLI on this machine."),
     Key("KIRO_CLI_PATH", ("harnesses.kiro.cli_path",), kind="path", doc="Kiro CLI on this machine."),
+    Key("COPILOT_CLI_PATH", ("harnesses.copilot.cli_path",), kind="path",
+        doc="GitHub Copilot CLI on this machine."),
     Key("CLAUDE_HOME_TEMPLATE", ("harnesses.claude.home_template",), kind="path",
         doc="Dedicated HOME template copied into each Claude Code run."),
     Key("CODEX_HOME_TEMPLATE", ("harnesses.codex.home_template",), kind="path",
         doc="Dedicated HOME template copied into each Codex run."),
     Key("KIRO_HOME_TEMPLATE", ("harnesses.kiro.home_template",), kind="path",
         doc="Dedicated HOME template copied into each Kiro run."),
+    Key("COPILOT_HOME_TEMPLATE", ("harnesses.copilot.home_template",), kind="path",
+        doc="Dedicated HOME template copied into each GitHub Copilot run."),
     # ── Image build ──────────────────────────────────────────────────────────
     # Per-harness source strategy consumed by the standalone agentcore-deploy component.
     Key("CLAUDE_HARNESS_SOURCE", ("harnesses.claude.harness_source",), kind="harness_source",
@@ -141,6 +161,10 @@ KEYS = (
         redeploy="agentcore-deploy: the bundle is rebuilt from the new source",
         doc="pinned (default) | installed | latest. How the Kiro version for the AgentCore bundle "
             "is selected; as CLAUDE_HARNESS_SOURCE."),
+    Key("COPILOT_HARNESS_SOURCE", ("harnesses.copilot.harness_source",), kind="harness_source",
+        redeploy="agentcore-deploy: the bundle is rebuilt from the new source",
+        doc="pinned (default) | installed | latest. How the GitHub Copilot CLI version for the "
+            "AgentCore bundle is selected; as CLAUDE_HARNESS_SOURCE."),
     Key("CLAUDE_HARNESS_VERSION", ("harnesses.claude.harness_version",),
         redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
         doc="Claude Code version for the AgentCore bundle (default in deploy.properties.example); "
@@ -151,6 +175,10 @@ KEYS = (
     Key("KIRO_HARNESS_VERSION", ("harnesses.kiro.harness_version",),
         redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
         doc="Kiro CLI version for the AgentCore bundle (default in deploy.properties.example)."),
+    Key("COPILOT_HARNESS_VERSION", ("harnesses.copilot.harness_version",),
+        redeploy="agentcore-deploy: the bundle is rebuilt for the new version (an in-place upgrade)",
+        doc="GitHub Copilot CLI version for the AgentCore bundle (default in "
+            "deploy.properties.example); the deploy installs @github/copilot-linux-arm64@<version>."),
     Key("HARNESS_TRUSTED_SOURCES", ("harness_image.trusted_sources",), kind="comma_list",
         redeploy="agentcore-deploy: the next bundle fetch uses the new allowlist",
         doc="Comma-separated https hostnames downloads may come from. "
@@ -160,6 +188,11 @@ KEYS = (
         redeploy="agentcore-deploy: used on the next Kiro bundle fetch",
         doc="Optional. URL template for downloading Kiro. "
             "Placeholders: {version} and {arch}. Must be a host in HARNESS_TRUSTED_SOURCES."),
+    Key("COPILOT_DOWNLOAD_URL", ("harness_image.copilot_download_url",),
+        redeploy="agentcore-deploy: used on the next GitHub Copilot bundle fetch",
+        doc="Optional. URL template for downloading the GitHub Copilot CLI linux-arm64 package. "
+            "Placeholder: {version}. Must be a host in HARNESS_TRUSTED_SOURCES. Unset: the npm "
+            "registry's @github/copilot-linux-arm64 tarball, verified against its published sha512."),
     Key("HARNESS_IMAGE_WORKSTATION_CONFIG", ("harness_image.workstation_config",), kind="bool",
         redeploy="agentcore-deploy: the next bundle bakes in (or omits) the workstation config snapshot",
         doc="false (default) | true. When true, agentcore-deploy bakes this workstation's "
@@ -177,6 +210,10 @@ KEYS = (
     Key("KIRO_CONFIG_DIR", ("harnesses.kiro.config_dir",), kind="path",
         redeploy="restart the API and worker",
         doc="Workstation config directory to read Kiro defaults from. Default: ~/.kiro."),
+    Key("COPILOT_CONFIG_DIR", ("harnesses.copilot.config_dir",), kind="path",
+        redeploy="restart the API and worker",
+        doc="Workstation config directory to read GitHub Copilot defaults from. "
+            "Default: $COPILOT_HOME or ~/.copilot."),
     Key("CLAUDE_CONFIG_INCLUDE", ("harnesses.claude.config_include",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated paths relative to CLAUDE_CONFIG_DIR added to the default copy allowlist."),
@@ -186,6 +223,9 @@ KEYS = (
     Key("KIRO_CONFIG_INCLUDE", ("harnesses.kiro.config_include",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated paths relative to KIRO_CONFIG_DIR added to the default copy allowlist."),
+    Key("COPILOT_CONFIG_INCLUDE", ("harnesses.copilot.config_include",), kind="comma_list",
+        redeploy="restart the API and worker",
+        doc="Comma-separated paths relative to COPILOT_CONFIG_DIR added to the default copy allowlist."),
     Key("CLAUDE_CONFIG_EXCLUDE", ("harnesses.claude.config_exclude",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated paths (or mcp:<name>) removed from the Claude default copy allowlist."),
@@ -195,6 +235,9 @@ KEYS = (
     Key("KIRO_CONFIG_EXCLUDE", ("harnesses.kiro.config_exclude",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated paths (or mcp:<name>) removed from the Kiro default copy allowlist."),
+    Key("COPILOT_CONFIG_EXCLUDE", ("harnesses.copilot.config_exclude",), kind="comma_list",
+        redeploy="restart the API and worker",
+        doc="Comma-separated paths (or mcp:<name>) removed from the GitHub Copilot default copy allowlist."),
     Key("CLAUDE_SKILLS_DIRS", ("harnesses.claude.skills_dirs",), kind="paths",
         redeploy="restart the API and worker",
         doc="Comma-separated directories whose SKILL.md folders are added to each Claude run."),
@@ -204,6 +247,9 @@ KEYS = (
     Key("KIRO_SKILLS_DIRS", ("harnesses.kiro.skills_dirs",), kind="paths",
         redeploy="restart the API and worker",
         doc="Comma-separated directories whose skill folders are added to each Kiro run."),
+    Key("COPILOT_SKILLS_DIRS", ("harnesses.copilot.skills_dirs",), kind="paths",
+        redeploy="restart the API and worker",
+        doc="Comma-separated directories whose skill folders are added to each GitHub Copilot run."),
     Key("CLAUDE_STEERING_FILES", ("harnesses.claude.steering_files",), kind="paths",
         redeploy="restart the API and worker",
         doc="Comma-separated files/dirs that become CLAUDE.md or .claude/rules/ entries in each run."),
@@ -213,6 +259,9 @@ KEYS = (
     Key("KIRO_STEERING_FILES", ("harnesses.kiro.steering_files",), kind="paths",
         redeploy="restart the API and worker",
         doc="Comma-separated files/dirs that become .kiro/steering entries in each Kiro run."),
+    Key("COPILOT_STEERING_FILES", ("harnesses.copilot.steering_files",), kind="paths",
+        redeploy="restart the API and worker",
+        doc="Comma-separated files/dirs that become .copilot/instructions entries in each GitHub Copilot run."),
     Key("CLAUDE_MCP_CONFIG", ("harnesses.claude.mcp_config",), kind="path",
         redeploy="restart the API and worker",
         doc="Path to a JSON file with an 'mcpServers' key merged into each Claude run's .claude.json."),
@@ -222,6 +271,10 @@ KEYS = (
     Key("KIRO_MCP_CONFIG", ("harnesses.kiro.mcp_config",), kind="path",
         redeploy="restart the API and worker",
         doc="Path to a mcp.json file merged into each Kiro run's .kiro/settings/mcp.json."),
+    Key("COPILOT_MCP_CONFIG", ("harnesses.copilot.mcp_config",), kind="path",
+        redeploy="restart the API and worker",
+        doc="Path to a JSON file with an 'mcpServers' key merged into each GitHub Copilot run's "
+            ".copilot/mcp-config.json."),
     Key("CLAUDE_CONFIG_S3_URI", ("harnesses.claude.config_s3_uri",),
         redeploy="restart the API and worker",
         doc="s3://bucket/prefix/ synced read-only into each Claude run's HOME config dir."),
@@ -231,6 +284,9 @@ KEYS = (
     Key("KIRO_CONFIG_S3_URI", ("harnesses.kiro.config_s3_uri",),
         redeploy="restart the API and worker",
         doc="s3://bucket/prefix/ synced read-only into each Kiro run's HOME config dir."),
+    Key("COPILOT_CONFIG_S3_URI", ("harnesses.copilot.config_s3_uri",),
+        redeploy="restart the API and worker",
+        doc="s3://bucket/prefix/ synced read-only into each GitHub Copilot run's HOME config dir."),
     Key("CLAUDE_INHERIT_HOST_SETUP", ("harnesses.claude.inherit_host_setup",), kind="bool",
         redeploy="restart the API and worker",
         doc="true | false (default false). Reuse the installed Claude executable and provider "
@@ -244,11 +300,12 @@ KEYS = (
         doc="true | false (default false). Reuse the installed Kiro executable and provider "
             "config on the native runtime."),
     Key("AUTO_APPROVE", ("harnesses.claude.auto_approve", "harnesses.codex.auto_approve",
-                         "harnesses.kiro.auto_approve"), kind="bool",
+                         "harnesses.kiro.auto_approve", "harnesses.copilot.auto_approve"), kind="bool",
         redeploy="restart the API and worker",
         doc="true | false (default false; true recommended). true: the harnesses' own permission "
             "prompts are answered automatically inside each run's sandbox (Claude Code's auto mode "
-            "still sends you what it escalates); false: they come to you as approval cards."),
+            "still sends you what it escalates); false: they come to you as approval cards. "
+            "GitHub Copilot in autopilot (COPILOT_MODE) approves its own tool use either way."),
     Key("CLAUDE_ENV_PASSTHROUGH", ("harnesses.claude.env",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated environment variable names forwarded to Claude Code. "
@@ -260,6 +317,10 @@ KEYS = (
     Key("KIRO_ENV_PASSTHROUGH", ("harnesses.kiro.env",), kind="comma_list",
         redeploy="restart the API and worker",
         doc="Comma-separated environment variable names forwarded to Kiro. Default: empty."),
+    Key("COPILOT_ENV_PASSTHROUGH", ("harnesses.copilot.env",), kind="comma_list",
+        redeploy="restart the API and worker",
+        doc="Comma-separated environment variable names forwarded to GitHub Copilot. "
+            "Default: COPILOT_PROVIDER_API_KEY (the Bedrock API key start asks for)."),
     # H_RUNTIME_ARN: pin each harness's AgentCore runtime ARN instead of discovering by name.
     Key("CLAUDE_RUNTIME_ARN", ("agentcore.runtimes.claude.arn",),
         redeploy="restart only: the ARN is used at session creation, not in the deployed image",
@@ -270,6 +331,15 @@ KEYS = (
     Key("KIRO_RUNTIME_ARN", ("agentcore.runtimes.kiro.arn",),
         redeploy="restart only",
         doc="Optional. Pin the Kiro AgentCore runtime ARN instead of discovering by name."),
+    Key("COPILOT_RUNTIME_ARN", ("agentcore.runtimes.copilot.arn",),
+        redeploy="restart only",
+        doc="Optional. Pin the GitHub Copilot AgentCore runtime ARN instead of discovering by name."),
+    # ── Plugins ──────────────────────────────────────────────────────────────
+    Key("PLUGINS", ("plugins",), kind="plugins",
+        redeploy="restart the API and worker",
+        doc="Comma-separated plugin sources (owner/repo, git URLs, NAME@SOURCE, …) added to "
+            "every new comparison. Each line is validated with parse_sources; lines are fetched "
+            "fresh at comparison creation. See deploy.properties.example 2H."),
     # ── Other ────────────────────────────────────────────────────────────────
     Key("CODEX_PROVIDER", ("harnesses.codex.provider",),
         redeploy="restart the API and worker",
@@ -428,6 +498,8 @@ KIRO_AUTHS = ("copy-host-login", "login-in-home")
 HARNESS_SOURCES = ("pinned", "installed", "latest")
 ISOLATIONS = ("shared", "per-user")
 CONFIG_DEFAULT_CHOICES = ("default", "overrides", "none")
+# GitHub Copilot's ACP session modes this app runs in. Plan mode only plans, so it is not offered.
+COPILOT_MODES = ("autopilot", "agent")
 
 
 def _typed(key: Key, value: str, base: Path):
@@ -484,6 +556,12 @@ def _typed(key: Key, value: str, base: Path):
             raise PropertiesError(
                 f"{PROPERTIES_FILE}: {key.name} must be one of {', '.join(HARNESS_SOURCES)}, got {value!r}")
         return value
+    if key.kind == "copilot_mode":
+        if value not in COPILOT_MODES:
+            raise PropertiesError(
+                f"{PROPERTIES_FILE}: {key.name} must be one of {', '.join(COPILOT_MODES)}, got {value!r}",
+                gate="human", fix=f"set {key.name} = autopilot (recommended) or agent")
+        return value
     if key.kind == "isolation":
         if value not in ISOLATIONS:
             raise PropertiesError(
@@ -495,6 +573,15 @@ def _typed(key: Key, value: str, base: Path):
                 f"{PROPERTIES_FILE}: {key.name} must be one of "
                 f"{', '.join(CONFIG_DEFAULT_CHOICES)}, got {value!r}")
         return value
+    if key.kind == "plugins":
+        # Comma-separated plugin sources (URLs typically have no literal commas).
+        lines = [item.strip() for item in value.split(",") if item.strip()]
+        from .plugins import PluginError, parse_sources
+        try:
+            parse_sources(lines)
+        except PluginError as exc:
+            raise PropertiesError(f"{PROPERTIES_FILE}: {key.name}: {exc}") from None
+        return lines
     if key.kind == "bool":
         if value.lower() == "true":
             return True

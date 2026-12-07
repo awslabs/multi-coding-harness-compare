@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import signal
 import sys
 from contextlib import suppress
@@ -25,6 +26,30 @@ class HarnessTurnError(RuntimeError):
 
 def emit(type: str, data: dict):
     print(json.dumps({"type": type, "data": data}, default=str), flush=True)
+
+
+# A string this long made only of base64 characters, without even a line break, is a file
+# (an image, a PDF), not text: command output such as `seq` or hashes comes in lines.
+_INLINE_FILE_MIN = 64 * 1024
+_BASE64 = re.compile(r"[A-Za-z0-9+/=]+")
+
+
+def without_inline_files(value):
+    """value with each inline file replaced by a note of its size.
+
+    A file a harness reads arrives in its native messages as base64, sometimes twice. The
+    host reads events one line of at most 8 MiB at a time (native_sandbox, agentcore_sandbox),
+    and the transcript has no use for bytes the workspace already holds.
+    """
+    if isinstance(value, str):
+        if len(value) >= _INLINE_FILE_MIN and _BASE64.fullmatch(value):
+            return f"<{len(value)} characters of base64 omitted>"
+        return value
+    if isinstance(value, list):
+        return [without_inline_files(item) for item in value]
+    if isinstance(value, dict):
+        return {key: without_inline_files(item) for key, item in value.items()}
+    return value
 
 
 def session_missing(exc: Exception) -> bool:
@@ -195,3 +220,204 @@ def _bridge_environment():
 BRIDGE_SERVER = {"command": sys.executable,
                  "args": [str(Path(__file__).resolve().parent.parent / "bridge.py")],
                  "env": _bridge_environment()}
+
+
+# ── Plugin MCP server translation ─────────────────────────────────────────────
+# Claude Code loads a plugin's .mcp.json itself; for the other harnesses the adapter
+# translates it. Variables expand from this sandbox's environment, except the run's
+# forwarded credentials (Copilot hides them from its MCP servers too) and AWS's.
+
+
+def _hidden(name: str, hidden) -> bool:
+    return name in hidden or name.startswith("AWS_")
+
+
+def _expand_plugin_vars_str(s: str, path: str, data: str, hidden=()) -> tuple[str, str | None]:
+    """Expand ${CLAUDE_PLUGIN_ROOT}, ${CLAUDE_PLUGIN_DATA}, ${VAR} and ${VAR:-default} in *s*.
+
+    Returns (expanded, None), or ("", why) for a variable that is unset without a default or
+    that plugins are not given.
+    """
+    parts: list[str] = []
+    pos = 0
+    for m in re.finditer(r'\$\{([^}]+)\}', s):
+        parts.append(s[pos:m.start()])
+        expr = m.group(1)
+        var, _, default = expr.partition(":-")
+        if expr == 'CLAUDE_PLUGIN_ROOT':
+            parts.append(path)
+        elif expr == 'CLAUDE_PLUGIN_DATA':
+            parts.append(data)
+        elif _hidden(var, hidden):
+            return '', f"{var} is a credential plugins are not given"
+        elif ':-' in expr:
+            parts.append(os.environ.get(var, default))
+        else:
+            val = os.environ.get(expr)
+            if val is None:
+                return '', f"{expr} is not set"
+            parts.append(val)
+        pos = m.end()
+    parts.append(s[pos:])
+    return ''.join(parts), None
+
+
+def expand_plugin_vars(value, path: str, data: str, hidden=()) -> tuple[object, str | None]:
+    """Expand plugin variables throughout *value* (str, list or dict; other scalars as they are).
+
+    Returns (expanded, None), or (None, why) when any variable cannot be expanded.
+    """
+    if isinstance(value, str):
+        result, miss = _expand_plugin_vars_str(value, path, data, hidden)
+        return (result, None) if miss is None else (None, miss)
+    if isinstance(value, list):
+        out = []
+        for item in value:
+            expanded, miss = expand_plugin_vars(item, path, data, hidden)
+            if miss is not None:
+                return None, miss
+            out.append(expanded)
+        return out, None
+    if isinstance(value, dict):
+        out = {}
+        for k, v in value.items():
+            expanded, miss = expand_plugin_vars(v, path, data, hidden)
+            if miss is not None:
+                return None, miss
+            out[k] = expanded
+        return out, None
+    return value, None
+
+
+def _server_kind(server: dict) -> str:
+    """Classify a Claude-form MCP server entry: 'stdio', 'http', 'sse', or 'unknown'."""
+    if server.get("command"):
+        return "stdio"
+    t = server.get("type", "")
+    if t in ("http", "streamable-http"):
+        return "http"
+    if t == "sse":
+        return "sse"
+    return "unknown"
+
+
+def plugin_mcp_to_codex(server: dict, path: str, data: str, hidden=()
+                        ) -> tuple[dict | None, str | None]:
+    """Translate one Claude-form MCP server entry to Codex form.
+
+    Returns ``(translated, None)`` on success or ``(None, reason)`` on failure.
+    Codex stdio: ``{command, args?, env?, cwd?}`` (no ``type`` key).
+    Codex HTTP: ``{url, http_headers?}`` (no ``type`` key).
+    SSE is not supported by Codex.
+    """
+    expanded, miss = expand_plugin_vars(server, path, data, hidden)
+    if miss is not None:
+        return None, miss
+    if not isinstance(expanded, dict):
+        return None, "server is not a dict after expansion"
+    kind = _server_kind(expanded)
+    if kind == "stdio":
+        result: dict = {"command": expanded["command"]}
+        if "args" in expanded:
+            result["args"] = expanded["args"]
+        if "env" in expanded:
+            result["env"] = expanded["env"]
+        if "cwd" in expanded:
+            result["cwd"] = expanded["cwd"]
+        return result, None
+    if kind == "http":
+        result = {"url": expanded["url"]}
+        headers = expanded.get("http_headers") or expanded.get("headers")
+        if headers:
+            result["http_headers"] = headers
+        return result, None
+    if kind == "sse":
+        return None, "SSE servers are not supported by Codex"
+    return None, f"unsupported server type for Codex: {expanded.get('type')!r}"
+
+
+def plugin_mcp_to_kiro(server: dict, path: str, data: str, hidden=()
+                       ) -> tuple[dict | None, str | None]:
+    """Translate one Claude-form MCP server entry to Kiro ACP form.
+
+    Returns ``(translated, None)`` on success or ``(None, reason)`` on failure.
+    Kiro stdio: ``{command, args, env:[{name,value}]}`` (name supplied by caller).
+    Kiro HTTP/SSE: ``{type, url, headers:[{name,value}]}`` (name supplied by caller).
+    """
+    expanded, miss = expand_plugin_vars(server, path, data, hidden)
+    if miss is not None:
+        return None, miss
+    if not isinstance(expanded, dict):
+        return None, "server is not a dict after expansion"
+    kind = _server_kind(expanded)
+    if kind == "stdio":
+        env_dict = expanded.get("env") or {}
+        env_list = [{"name": k, "value": v} for k, v in env_dict.items()]
+        # ACP requires both arrays, empty or not.
+        return {"command": expanded["command"], "args": expanded.get("args") or [], "env": env_list}, None
+    if kind in ("http", "sse"):
+        url = expanded.get("url", "")
+        headers_raw = expanded.get("headers") or expanded.get("http_headers") or {}
+        headers_list = [{"name": k, "value": v} for k, v in headers_raw.items()]
+        t = "sse" if kind == "sse" else "http"
+        return {"type": t, "url": url, "headers": headers_list}, None
+    return None, f"unsupported server type for Kiro: {expanded.get('type')!r}"
+
+
+def plugin_mcp_to_copilot(server: dict, path: str, data: str, hidden=()
+                          ) -> tuple[dict | None, str | None]:
+    """Translate one Claude-form MCP server entry to Copilot ACP form.
+
+    Returns ``(translated, None)`` on success or ``(None, reason)`` on failure.
+    Copilot stdio: ``{type:"local", command, args, env, tools:["*"]}``.
+    Copilot HTTP/SSE: ``{type, url, headers, tools:["*"]}``.
+    """
+    expanded, miss = expand_plugin_vars(server, path, data, hidden)
+    if miss is not None:
+        return None, miss
+    if not isinstance(expanded, dict):
+        return None, "server is not a dict after expansion"
+    kind = _server_kind(expanded)
+    if kind == "stdio":
+        result: dict = {"type": "local", "command": expanded["command"], "tools": ["*"]}
+        if "args" in expanded:
+            result["args"] = expanded["args"]
+        if "env" in expanded:
+            result["env"] = expanded["env"]
+        return result, None
+    if kind in ("http", "sse"):
+        url = expanded.get("url", "")
+        headers = expanded.get("headers") or expanded.get("http_headers") or {}
+        t = "sse" if kind == "sse" else "http"
+        return {"type": t, "url": url, "headers": headers, "tools": ["*"]}, None
+    return None, f"unsupported server type for Copilot: {expanded.get('type')!r}"
+
+
+def resolve_plugin_server_name(server_name: str, plugin_name: str, taken: set[str]) -> str:
+    """The plugin server's own name, or "<plugin>-<server>" when *taken* has it; recorded in *taken*."""
+    name, number = server_name, 1
+    while name in taken:
+        number += 1
+        name = f"{plugin_name}-{server_name}" + (f"-{number}" if number > 2 else "")
+    taken.add(name)
+    return name
+
+
+def plugin_mcp_servers(plugins: list[dict], translate, taken: set[str], harness: str,
+                       hidden=()) -> dict:
+    """Every turn plugin's MCP servers in one harness's form, named clear of *taken*.
+
+    *translate* is one of the plugin_mcp_to_* functions; *hidden* names the run's forwarded
+    credentials. A server it cannot express is left out, with a diagnostic naming the plugin,
+    the server and why.
+    """
+    servers = {}
+    for plugin in plugins or []:
+        for name, server in (plugin.get("mcp_servers") or {}).items():
+            translated, error = translate(server, plugin["path"], plugin["data"], hidden)
+            if error:
+                emit("diagnostic", {"text": f"Plugin {plugin['name']!r} MCP server {name!r} is not "
+                                            f"available to {harness}: {error}"})
+                continue
+            servers[resolve_plugin_server_name(name, plugin["name"], taken)] = translated
+    return servers

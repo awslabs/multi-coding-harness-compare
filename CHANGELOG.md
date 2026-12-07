@@ -1,5 +1,69 @@
 # Changelog
 
+## v1.5.0 — 2026-12-07
+
+For full details see [docs/releases/v1.5.0.md](docs/releases/v1.5.0.md).
+
+### Added
+
+- **GitHub Copilot CLI as a fourth harness.** Any of the three slots can run GitHub Copilot, on `native` or
+  `agentcore`, over the Agent Client Protocol (`copilot --acp`), in autopilot mode by default
+  (`COPILOT_MODE`); a new comparison still starts with Claude Code, Codex and Kiro. GitHub Copilot is designed
+  to work with Amazon Bedrock inference through an Amazon Bedrock API key, a prerequisite for its slots;
+  other inference providers are not in scope. Claude Code, Codex and Kiro need no Bedrock API key.
+- **Every Bedrock model GitHub Copilot can speak to**: Claude through the Bedrock runtime's Anthropic
+  Messages API, OpenAI GPT-5 and later through the Responses API, and every other such model through Chat
+  Completions. Models served only through InvokeModel and Converse are left out, and preflight's
+  `copilot-endpoint` check fails a `COPILOT_MODEL` among them. `COPILOT_MODEL` defaults to
+  `us.anthropic.claude-sonnet-5-5`.
+- **Amazon Bedrock API key at start.** `start` asks for it with hidden input in a boxed ACTION NEEDED block,
+  or takes `COPILOT_PROVIDER_API_KEY` from its shell, and gives it to the worker only. It is never written to
+  `deploy.properties` or any file; AgentCore turns receive it in the encrypted per-turn secrets object.
+- `COPILOT_*` keys in `deploy.properties` for the model, mode, endpoint, CLI path, HOME template,
+  configuration overlays, environment passthrough, runtime ARN and image version.
+- **Plugins from git links.** A comparison lists plugins as in a coding CLI (`owner/repo`, git URLs,
+  `/tree/REF/PATH`, `NAME@SOURCE`, `NAME@MARKETPLACE`, pasted `/plugin ...` commands); `PLUGINS` in
+  `deploy.properties` sets the default list. They are fetched fresh when the comparison is created, pinned to
+  that commit for every slot, and given to every harness: Claude Code loads each whole plugin, and Codex,
+  Kiro and GitHub Copilot get its skills and MCP servers.
+- **Parallel grading.** `check_parallelism` (5) grades that many checks at once on this Mac, each in its own
+  copy of the checkout and block of loopback ports; a check that fails beside others runs again alone.
+- **Bedrock retries.** The app's Bedrock calls retry transient errors with exponential backoff and full
+  jitter (`bedrock_retry_attempts`, `bedrock_retry_base_seconds`, `bedrock_retry_max_seconds`).
+
+### Changed
+
+- **Checks run as on a developer's Mac.** Each uv or npm project installs its packages once before checks
+  (online in a scratch copy, then offline into the checkout), and uv, uvx and npx are on the checks' `PATH`.
+  A check may use any free port in `loopback_ports` (`8000-9000`, replacing `native_port_start`), port 0
+  gets a free one, and `PORT` is set only for a check that uses it.
+- `test_fix_rounds` is 5 by default and at most 5, and the test stage stops as soon as another turn cannot
+  change the result or a round repeats the last one's failures.
+- The relevance judge sees lockfiles, caches and binary files by path only, and its input shrinks until it
+  fits the model's context window.
+- `agentcore-deploy` manages four runtimes; a deployment made before this release gains `<prefix>_copilot`
+  on its next deploy (preflight exit 41 until then). `AGENTCORE_RUNTIME_NAME_PREFIX` may be at most 40
+  characters.
+- `deploy.properties.example` is arranged into mandatory, nice-to-have and advanced sections; keys and
+  values are unchanged.
+- `EVALUATOR_VERSION` 11.
+
+### Fixed
+
+- Claude Code: reading a screenshot ended the turn on the Agent SDK's 1 MiB message limit.
+- AgentCore: a turn that ran uv could not come back to the Mac (case-only links in uv's Linux Python), and
+  a comparison that could never be saved blocked every new comparison with `storage_failed`.
+- Codex: a command that printed nothing failed the evaluation (`aggregatedOutput: null`).
+- A passing check that rewrote a tool cache such as `.pytest_cache` was voided.
+- `--set HARNESS_CONFIG_DEFAULT_CHOICE` wrote over an explanation line instead of the key.
+
+### Upgrading
+
+- Stop the services and pull. On `agentcore`, authorize and run `./bootstrap.sh --deploy --start` in
+  Terminal.app (it adds the GitHub Copilot runtime); on `native`, run `./bootstrap.sh --start` in Terminal.app.
+  Enter GitHub Copilot's Amazon Bedrock API key at the prompt, or press Enter to skip it.
+- Optionally set `PLUGINS`, set `test_fix_rounds = 5`, and delete `native_port_start` from `config.toml`.
+
 ## v1.4.0 — 2026-11-23
 
 For full details see [docs/releases/v1.4.0.md](docs/releases/v1.4.0.md).

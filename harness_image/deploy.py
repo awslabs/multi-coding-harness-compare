@@ -433,6 +433,7 @@ def plan(
             kiro_url_template,
             hv.cli_path,
             cfg.data_root,
+            copilot_url_template=props.get("COPILOT_DOWNLOAD_URL") or None,
         )
         resolved.append(rv)
 
@@ -548,6 +549,7 @@ async def deploy(
                     kiro_url_template=kiro_url_template,
                     config_snapshot_dir=snap_dir,
                     expected_integrity=integrity_map.get(harness),
+                    uri=resolved_map[harness].uri,
                 )
                 bundle_key = f"{prefix}/bundles/{harness}/deployment_package.zip"
                 await asyncio.to_thread(

@@ -3,6 +3,8 @@
 """Host-side AgentCore Runtime backend — runs harnesses in Firecracker microVMs."""
 import asyncio
 import base64
+import collections
+import contextlib
 import hashlib
 import io
 import json
@@ -11,6 +13,7 @@ import os
 import tarfile
 import threading
 import time
+import unicodedata
 import zlib
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
@@ -21,6 +24,7 @@ from .bridge import atomic_json
 from .config import Config
 from .isolation import make_writable
 from .agentcore_provision import runtime_name as _runtime_name
+from .store import HARNESS_NAMES
 
 log = logging.getLogger(__name__)
 
@@ -68,8 +72,20 @@ def _collect_secrets(home: Path, harness: str) -> dict[str, bytes]:
     return found
 
 
-def _pack_secrets(secrets: dict[str, bytes]) -> bytes:
-    """Serialise {path: bytes} as a zlib-compressed JSON object.
+def _collect_env_secrets(harness: str, harness_cfg) -> dict[str, str]:
+    """{name: value} of the credentials this harness needs from the environment.
+
+    Only names in host_setup.ENV_SECRETS that the harness also forwards (its env
+    passthrough) and that are set in this process; values are never logged.
+    """
+    from .host_setup import ENV_SECRETS
+    forwarded = set(getattr(harness_cfg, "env", None) or ())
+    return {name: os.environ[name] for name in ENV_SECRETS.get(harness, ())
+            if name in forwarded and os.environ.get(name)}
+
+
+def _pack_secrets(secrets: dict[str, bytes], env: dict[str, str] | None = None) -> bytes:
+    """Serialise {path: bytes} (and environment credentials) as a zlib-compressed JSON object.
 
     Values are base64-encoded so the wire format is printable ASCII JSON.
     Content is never written to logs.
@@ -78,6 +94,8 @@ def _pack_secrets(secrets: dict[str, bytes]) -> bytes:
         "v": 1,
         "files": {p: base64.b64encode(b).decode() for p, b in secrets.items()},
     }
+    if env:
+        payload["env"] = dict(env)
     return zlib.compress(json.dumps(payload).encode())
 
 
@@ -272,6 +290,22 @@ def _host_member(member, dest):
         return None
 
 
+def _merged_by_this_disk(members) -> set[str]:
+    """Names of links that a case-insensitive disk (macOS's default) would merge with another member.
+
+    A Linux tree can hold N/NAME -> ../n/name (terminfo does). Here both names are one
+    directory entry, so the link would replace its own target: the next write through it
+    fails with "Too many levels of symbolic links", or the target is lost. The other
+    member is kept.
+    """
+    def key(name):
+        return unicodedata.normalize("NFD", name).casefold()
+    names = collections.defaultdict(set)
+    for member in members:
+        names[key(member.name)].add(member.name)
+    return {m.name for m in members if m.issym() and len(names[key(m.name)]) > 1}
+
+
 def _transfer_failure(cause: str) -> HarnessTurnError:
     # Not the harness's doing, and retrying blindly would fail the same way.
     return HarnessTurnError(
@@ -300,6 +334,13 @@ def _harness_env(harness: str, cfg, harness_cfg) -> dict:
         env["AWS_DEFAULT_REGION"] = cfg.region
     elif harness == "kiro":
         # Kiro authenticates from its dedicated HOME template; only region needed here
+        env["AWS_REGION"] = cfg.region
+        env["AWS_DEFAULT_REGION"] = cfg.region
+    elif harness == "copilot":
+        # Copilot's own provider variables. Its Bedrock API key is a credential, so it
+        # travels in the per-turn secrets object, never in this job description.
+        from .adapters.copilot import provider_environment
+        env.update(provider_environment(harness_cfg.model_dump(), cfg.region))
         env["AWS_REGION"] = cfg.region
         env["AWS_DEFAULT_REGION"] = cfg.region
     return env
@@ -677,7 +718,7 @@ class AgentCore:
 
         runtimes: dict = {}
         any_resolved = False
-        for harness in ("claude", "codex", "kiro"):
+        for harness in HARNESS_NAMES:
             try:
                 arn, qualifier, info = await self._resolve_runtime(harness)
                 artifact = info.get("agentRuntimeArtifact", {})
@@ -800,7 +841,7 @@ class AgentCore:
                                  "workspace_mount": cfg.workspace_mount},
                   "runtimes": {}}
 
-        for harness in (harnesses or ["claude", "codex", "kiro"]):
+        for harness in (harnesses or list(HARNESS_NAMES)):
             entry = info["runtimes"].get(harness, {})
             if "blocked" in entry:
                 result["runtimes"][harness] = {"blocked": entry["blocked"]}
@@ -907,6 +948,11 @@ class AgentCore:
         if harness == "kiro":
             _require_kiro_login(harness_cfg, home)
 
+        # The comparison's plugins, from the first turn (arena/plugin_setup.py); they reach
+        # the microVM inside HOME with the job, so nothing is fetched there.
+        from .plugin_setup import install_run_plugins
+        plugin_report = install_run_plugins(self.config.root, run, home)
+
         for d in ("workspace", "bridge", "bridge/requests", "bridge/answers"):
             (root / d).mkdir(parents=True, exist_ok=True)
 
@@ -990,6 +1036,8 @@ class AgentCore:
                 "max_lifetime": cfg.max_lifetime,
             },
             "home_setup": home_setup,
+            "plugins": plugin_report,
+            "home": home_remote,
             "configuration": {
                 **harness_cfg.model_dump(exclude={"home_template"}),
                 "home_template_configured": bool(harness_cfg.home_template),
@@ -1050,8 +1098,10 @@ class AgentCore:
                            "version": version, "region": cfg.region}
 
         # Collect secret files from HOME before building any tarball. They travel via
-        # a dedicated encrypted S3 object, never inside the shared job tarball.
+        # a dedicated encrypted S3 object, never inside the shared job tarball, as do the
+        # credentials a harness takes from its environment.
         secrets_data = _collect_secrets(root / "home", harness)
+        env_secrets = _collect_env_secrets(harness, harness_cfg)
 
         job_json = {
             "run_id": run_id, "harness": harness, "phase": phase,
@@ -1076,7 +1126,7 @@ class AgentCore:
         if tools_stage:
             job_json["tools_stage"] = tools_stage
         # Secrets coordinates (bucket/key only; content never in job.json or logs).
-        if secrets_data:
+        if secrets_data or env_secrets:
             job_json["secrets"] = {"bucket": bucket, "key": secrets_s3_key}
 
         # Build tarball: workspace + bridge + home (secrets filtered) + arena source + job.json
@@ -1114,8 +1164,8 @@ class AgentCore:
             tf.addfile(ti, io.BytesIO(job_bytes))
 
         # Upload secrets object before job tarball so the in-VM agent can find it.
-        if secrets_data:
-            packed = _pack_secrets(secrets_data)
+        if secrets_data or env_secrets:
+            packed = _pack_secrets(secrets_data, env_secrets)
             kms_key = getattr(cfg, "transfer_kms_key_arn", None)
             await asyncio.to_thread(
                 _put_secrets_object,
@@ -1160,7 +1210,7 @@ class AgentCore:
 
         job.update(remote=remote, relay_thread=relay, mirror_task=mirror,
                    bucket=bucket, s3_key=job_s3_key, result_s3_key=result_s3_key,
-                   secrets_s3_key=secrets_s3_key if secrets_data else None)
+                   secrets_s3_key=secrets_s3_key if secrets_data or env_secrets else None)
         return remote
 
     # ── supervise ────────────────────────────────────────────────────────────
@@ -1500,12 +1550,22 @@ class AgentCore:
             remove_tree(incoming)
         incoming.mkdir(parents=True, exist_ok=True)
 
-        with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
-            tf.extractall(str(incoming), filter=_host_member)
-        # A link to a member left out above dangles, and snapshots cannot copy one.
-        for path in list(incoming.rglob("*")):
-            if path.is_symlink() and not path.exists():
-                path.unlink()
+        try:
+            with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tf:
+                members = tf.getmembers()
+                merged = _merged_by_this_disk(members)
+                tf.extractall(str(incoming), members=[m for m in members if m.name not in merged],
+                              filter=_host_member)
+            # A link to a member left out above dangles, and snapshots cannot copy one.
+            for path in list(incoming.rglob("*")):
+                if path.is_symlink() and not path.exists():
+                    path.unlink()
+        except Exception:
+            # Half a tree is of no use, and archiving the run would walk into it.
+            with contextlib.suppress(Exception):
+                make_writable(incoming)
+                remove_tree(incoming)
+            raise
 
         # "workspace" is required; "home" only appears once the harness has session state.
         # An older tarball without either arcname is the workspace itself.

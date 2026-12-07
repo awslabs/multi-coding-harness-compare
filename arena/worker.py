@@ -17,11 +17,13 @@ from .config import Config
 from .evaluation import (EVALUATOR_VERSION, CandidateTestRunner, Plan, default_plan, evaluate_candidate,
                          evaluation_status, prepare_plan, repository_context)
 from .harness_tests import (MANIFEST_NAME, bounded_log_tail, build_plan, create_lock,
-                             enforce_lock, format_fix_feedback, format_repair_feedback, load_manifest)
+                             enforce_lock, failure_signature, format_fix_feedback, format_repair_feedback,
+                             load_manifest, unchangeable_failure)
 from .isolation import execution_runtime, command, copy_tree, immutable, initialize_checkout, make_writable, patch, tree_hash
 from .model_match import model_mismatch
 from .participants import participants_of, slot_label
 from .prompts import TEMPLATE_VERSION, effective_prompt, follow_ups, for_participant
+from .plugin_setup import turn_plugins
 from .service import Service
 from .artifact_storage import StorageError, remove_tree
 from .artifact_readiness import RECOVERABLE
@@ -253,6 +255,7 @@ class Worker:
                 state = self.storage.state(id)
                 if root.exists() and state["status"] not in ("evicting", "restoring", "restore_failed"):
                     self.archive_scratch(root)
+                    self.discard_transfer_leftovers(root)
                     self.archive_closed_logs()
                     self.storage.save_checkpoint(id)
                     atomic_json(root / "comparison-report.json", self.service.report(id, archival=True))
@@ -265,6 +268,20 @@ class Worker:
             self.store.update("comparison", id, status="storage_failed", artifact_error=str(exc))
             self.store.event(id, "artifact_storage_failed", {"error": str(exc)})
             raise
+
+    @staticmethod
+    def discard_transfer_leftovers(root):
+        """Remove half-unpacked AgentCore transfers; they hold nothing to keep.
+
+        An AgentCore turn's result is unpacked into runs/RUN/workspace.incoming and moved
+        into place in the same call, so with writers stopped, one that is still there is
+        what a failed transfer left. Archived, it would store a partial HOME and could
+        hold links that fail the archive, which blocks every new comparison.
+        """
+        for leftover in root.glob("runs/*/workspace.incoming"):
+            if leftover.is_dir() and not leftover.is_symlink():
+                make_writable(leftover)
+                remove_tree(leftover)
 
     def archive_scratch(self, root):
         # Also find scratch from older runs that predate temporary-path.json.
@@ -920,7 +937,8 @@ class Worker:
                 "harness": run["harness"], "session_id": run.get("session_id"),
                 "workspace": runtime.get("workspace", "/workspace"),
                 "config": self.config.harness_for_run(run).model_dump(exclude={"home_template"}),
-                "max_turns": self.config.max_turns, "setup_seconds": self.config.setup_seconds})
+                "max_turns": self.config.max_turns, "setup_seconds": self.config.setup_seconds,
+                "plugins": turn_plugins(run.get("plugins") or [], runtime.get("home"))})
             current = self.store.get("run", run_id)
             current["attempts"][-1] = attempt
             self.store.update("run", run_id, runtime=runtime, spec_version=spec["spec_version"],
@@ -1642,6 +1660,7 @@ class Worker:
         _persist_stage()
 
         # ── Fix loop ───────────────────────────────────────────────────────────
+        previous_failures = None  # (round, failure_signature) of the last verified round
         for round_num in range(fix_rounds + 1):
             _current_round[0] = round_num
 
@@ -1898,6 +1917,35 @@ class Worker:
                                  {"round": round_num, "total": len(checks_now)}, run_id)
                 _persist_stage("complete")
                 return plan, stop, _test_info()
+
+            # Stop before spending fix turns that cannot change the result: every failure is one
+            # no implementation change can alter, or this round failed exactly as the last did.
+            reasons = [unchangeable_failure(c, lock_file_paths) for c in failing]
+            signature = failure_signature(failing)
+            repeated = previous_failures is not None and previous_failures[1] == signature
+            if round_num < fix_rounds and (all(reasons) or repeated):
+                evaluated_round = round_num
+                stage_entry["evaluated_round"] = evaluated_round
+                failing_ids = [c.get("id", "?") for c in failing[:5]]
+                if all(reasons):
+                    code = "unchangeable_failures"
+                    why = (f"another fix turn cannot change the {len(failing)} scored check(s) still "
+                           f"failing ({'; '.join(sorted(set(reasons)))})")
+                else:
+                    code = "no_progress"
+                    why = (f"the same {len(failing)} scored check(s) failed the same way as in "
+                           f"round {previous_failures[0]}")
+                self.store.event(id_, "test_stage_stopped_early",
+                                 {"round": round_num, "reason": code, "failing": len(failing)}, run_id)
+                verify_entry["outcome"] = code
+                stage_entry["rounds"].append(verify_entry)
+                stop = _make_stop(code,
+                    f"Stopped after round {round_num} of {fix_rounds}: {why}: {', '.join(failing_ids)}. "
+                    f"Scored the code from round {round_num}.",
+                    detail=", ".join(failing_ids))
+                _persist_stage("complete")
+                return plan, stop, _test_info()
+            previous_failures = (round_num, signature)
 
             if round_num >= fix_rounds:
                 evaluated_round = round_num

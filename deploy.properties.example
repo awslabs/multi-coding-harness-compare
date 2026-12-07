@@ -1,374 +1,424 @@
-# deploy.properties — every value that changes between users, machines and AWS accounts.
+# deploy.properties — every value that differs between users, machines and AWS accounts.
 #
 # HOW TO USE
-#   1. Copy this file:
-#        cp deploy.properties.example deploy.properties
-#   2. Fill every YOUR_ value and the /absolute/path/to/projects line, then run
-#      ./bootstrap.sh — it asks only for values that are still marked as placeholders.
-#      Or leave them: bootstrap stops with exit 20 and one question per unanswered key,
-#      and each answer is recorded with ./bootstrap.sh --set KEY=VALUE.
-#      (Without step 1, the first ./bootstrap.sh run makes this copy itself.)
-#   3. AI assistants: use ./bootstrap.sh --set KEY=VALUE for each answer (repeatable).
-#      Unknown keys, multi-line values, and invalid values for typed keys are refused
-#      with exit 2 (the "error" field has the message and a suggested corrected value).
-#      Editing the file directly is equivalent; a bad value there is caught by preflight's
-#      configuration-loads check (exit 40, gate: human) with the same suggested fix.
-#      Never write environment-specific values into config.toml.
+#   1. cp deploy.properties.example deploy.properties   (the first ./bootstrap.sh run does it)
+#   2. Fill in SECTION 1. Sections 2 and 3 are optional; leave them as they are until needed.
+#   3. Run ./bootstrap.sh. It asks once for each value still marked YOUR_ (exit 20) and records
+#      every answer with ./bootstrap.sh --set KEY=VALUE; editing this file directly is the same.
 #
-#   Naming rules for typed keys:
-#     AGENTCORE_RUNTIME_NAME_PREFIX : [A-Za-z][A-Za-z0-9_]*, max 41 chars (no hyphens)
-#     AGENTCORE_EXECUTION_ROLE_NAME : [\\w+=,.@-], max 64 chars
-#     AGENTCORE_INLINE_POLICY_NAME  : [\\w+=,.@-], max 128 chars
-#     USER_NAMESPACE                : [a-z0-9][a-z0-9-]* (lowercase, no underscores)
+#   SECTION 1  MANDATORY ............... what the app and its harnesses need to run
+#   SECTION 2  OPTIONAL, NICE TO HAVE .. your skills, MCP servers, steering, plugins, models
+#   SECTION 3  OPTIONAL, ADVANCED ...... everything else
 #
-# Format: KEY = VALUE, one per line; lines starting with # are comments; a value may
-# reference another key as ${KEY}. An empty value means "not set". Never put credentials
-# here — secret-looking keys (TOKEN, SECRET, PASSWORD, API_KEY, ...) are refused because
-# this file holds coordinates only: profile names, regions, bucket URIs, role names, paths.
-#
-# Precedence: a literal value in config.toml still wins for that field. Use
-# multi-coding-harness-compare doctor to see where every value came from. Changes take
-# effect when the API and worker restart; keys whose comment says "agentcore-deploy" also
-# need that deployment step.
+# FORMAT   One KEY = VALUE per line; # starts a comment; ${KEY} reuses another key's value;
+#          an empty value means "not set". To use a commented-out key, delete its leading "# ".
+# APPLY    Restart the services (stop, then start). Keys marked [deploy] also need
+#          ./bootstrap.sh --deploy (agentcore-deploy) before AgentCore runs see them.
+# SECRETS  Never here: secret-looking keys (TOKEN, SECRET, PASSWORD, API_KEY, ...) are refused.
+#          GitHub Copilot's Amazon Bedrock API key is asked for by `start`, never stored (1A).
+# MORE     A literal in config.toml still wins for its field; `multi-coding-harness-compare
+#          doctor` shows where every value came from. AI assistants: record answers with --set
+#          (unknown keys and invalid values are refused with exit 2 and a suggested fix), and
+#          never write environment-specific values into config.toml.
 
-# ══ Required: replace every YOUR_ value ═════════════════════════════════════════════════════
-# Core settings every deployment must fill before the first run.
 
-# Where harnesses run: native (macOS Seatbelt on this workstation) or agentcore (Bedrock
-# AgentCore microVMs).
-#   native    = macOS Seatbelt sandbox on this workstation
-#   agentcore = Bedrock AgentCore microVMs; Claude Code and Codex authenticate
-#               through the runtime's execution role — no API key is forwarded.
-#               Runtimes must be deployed before the first comparison (agentcore-deploy).
+# ╔════════════════════════════════════════════════════════════════════════════════════════════╗
+# ║                                                                                            ║
+# ║   SECTION 1 OF 3  ·  MANDATORY                                                             ║
+# ║   The app and its harnesses need every value in this section.                              ║
+# ║   Fill in 1A. 1B-1D ship with working defaults: check them, change only if needed.         ║
+# ║                                                                                            ║
+# ╚════════════════════════════════════════════════════════════════════════════════════════════╝
+
+# ── 1A · FILL IN ──────────────────────────────────────────────────────────────────────────────
+# Replace each YOUR_ value and the /absolute/path/to line; ./bootstrap.sh asks for any left.
+
+# Where harnesses run:
+#   native    = a macOS Seatbelt sandbox on this workstation
+#   agentcore = Bedrock AgentCore microVMs; Claude Code and Codex use the runtimes' execution
+#               role (no API key is forwarded) [deploy: before the first comparison]
 RUNTIME = YOUR_RUNTIME
 
-# How Kiro authenticates its login into each run (Kiro has no execution-role path on any runtime).
-#   copy-host-login = copies this workstation's Kiro login into each run's private HOME.
-#                     This always fetches the login from the host, even when KIRO_HOME_TEMPLATE
-#                     is set; the template supplies non-secret configuration only.
-#   login-in-home   = copies nothing; expects a login already inside KIRO_HOME_TEMPLATE
-#                     (or placed manually in the run HOME for fully offline setups).
+# How Kiro's login reaches each run (Kiro cannot use an execution role, on either runtime):
+#   copy-host-login = copy this workstation's Kiro login into each run's private HOME, also when
+#                     KIRO_HOME_TEMPLATE is set (the template then supplies settings only)
+#   login-in-home   = copy nothing; the login must already be inside KIRO_HOME_TEMPLATE (3E)
 KIRO_AUTH = YOUR_KIRO_AUTH
 
-# AWS credential profile for S3 artifacts, the Bedrock judge, and AgentCore.
-# Empty string uses the ambient AWS credential chain.
-# Restart only: a profile selects credentials and is baked into nothing deployed.
+# AWS profile for S3, the Bedrock judge and AgentCore; an empty value uses the ambient AWS
+# credential chain.
 AWS_PROFILE = YOUR_AWS_PROFILE
 
-# AWS region for S3 artifacts, the Bedrock judge, and AgentCore (for example us-east-1).
-# agentcore-deploy: runtimes, their environment and the role's log scope are regional.
+# AWS region for S3, Bedrock and AgentCore, for example us-east-1 [deploy: runtimes are regional].
 AWS_REGION = YOUR_AWS_REGION
 
-# S3 bucket name (without s3://) in this account; referenced by the URI keys below as ${S3_BUCKET}.
-# You create the bucket; the URIs below reference it.
+# An S3 bucket you created in this account (the name only, no s3://); the URIs in 1C use it.
 S3_BUCKET = YOUR_BUCKET
 
-# Comma-separated absolute paths to project directories comparisons may run against.
-# The service refuses repositories outside these roots.
+# Comma-separated absolute paths of the project folders comparisons may run against; the
+# service refuses repositories outside them.
 REPOSITORY_ROOTS = /absolute/path/to/projects
 
-
-# ══ Permission prompts: ask the human before deploying ═════════════════════════════════════
-# Who answers the coding harnesses' own permission prompts during a run. The default is false;
-# true is recommended. bootstrap does not stop for this key, so the assistant asks it with the
-# required inputs above. Restart only (stop, then --start); no agentcore-deploy.
-#   true  = answered automatically, inside each run's sandbox:
-#           Claude Code runs in auto mode; its classifier allows routine actions and blocks
-#             risky ones, and what it escalates still comes to you as an approval card. Where
-#             auto mode is unavailable (for example a model without it), its prompts are allowed.
-#           Codex's auto-review agent answers Codex's approval requests.
-#           Kiro's permission prompts are allowed.
-#   false = every permission prompt comes to you as an approval card, and the run waits for
-#           your answer: Claude Code's escalations (all of its prompts where auto mode is
-#           unavailable), every Codex approval request and every Kiro permission prompt.
-# Clarification questions and the test review reach you either way.
+# Who answers the harnesses' own permission prompts. bootstrap does not ask for this one, so
+# decide it now (AI assistants: ask the human, and recommend true).
+#   true  = answered inside each run's sandbox: Claude Code runs in auto mode (what it
+#           escalates still comes to you; where auto mode is unavailable its prompts are
+#           allowed), Codex's auto-review agent answers Codex, and Kiro's and GitHub Copilot's
+#           (agent mode) prompts are allowed
+#   false = every permission prompt comes to you as an approval card and the run waits (default)
+# Clarification questions and the test review reach you either way, and GitHub Copilot in
+# autopilot mode (1B) approves its own tool use either way.
 AUTO_APPROVE = false
 
+# GitHub Copilot also needs an Amazon Bedrock API key. It is NOT a value in this file: `start`
+# (./bootstrap.sh --start), run in Terminal.app, asks for it with hidden input or takes it from
+# COPILOT_PROVIDER_API_KEY in that shell; press Enter to start without GitHub Copilot. Create it
+# in the Amazon Bedrock console (API keys); its principal needs bedrock:CallWithBearerToken and
+# invoke access to the models Copilot slots use (for the OpenAI Responses API, also on the
+# account's default project). Only the worker holds it, in memory; native runs get it in their
+# environment, AgentCore turns in the encrypted per-turn secrets object.
+# AI assistants: never ask the human to paste the key into the conversation.
 
-# ══ This deployment's names in the AWS account and on this machine ════════════════════════
-# Deployment identity settings; keep identical across workstations sharing the same AWS account.
-#
-# Keeping these values identical on every workstation that shares the same AWS account lets
-# all workstations find the same IAM role and AgentCore runtimes without redeploying —
-# one set of runtimes is shared by the whole team (no redeploy per workstation).
-#
-# For a SEPARATE deployment in the same account (for example, testing a new version
-# alongside a running one): change SERVICE_PORT, AGENTCORE_RUNTIME_NAME_PREFIX (letters,
-# digits and underscores only), role and policy names, and both S3 URI prefixes. Otherwise
-# agentcore-deploy updates the shared runtimes in place.
-#
-# Alternatively, set AGENTCORE_ISOLATION = per-user and USER_NAMESPACE to give each
-# operator isolated role and runtime names within the same shared deployment.
+# ── 1B · MODELS AND GITHUB COPILOT ────────────────────────────────────────────────────────────
+# Bedrock inference profile or model IDs; each must be enabled in AWS_REGION for this account.
 
-# Local TCP port the API server and UI listen on.
-SERVICE_PORT = 8765
-
-# Local directory for the SQLite store, run workspaces, logs, and access token.
-# Relative paths resolve against the directory holding this file.
-# Keep it on a local disk — not in iCloud/Dropbox/OneDrive and not on a network share.
-# Restart; moving it abandons warm AgentCore sessions and local history.
-DATA_DIR = .arena
-
-# s3://bucket/prefix/ where finished comparison artifacts are archived.
-# Restart only; comparisons archived under a previous URI are no longer readable here.
-ARTIFACT_S3_URI = s3://${S3_BUCKET}/output/mchc/
-
-# s3://bucket/prefix/ for AgentCore job, result, and bundle transfer objects.
-# agentcore-deploy: bundles and the execution role's S3 scope follow this prefix.
-AGENTCORE_TRANSFER_S3_URI = s3://${S3_BUCKET}/code/ai-coding-assistant-agcore-runtime/
-
-# Prefix used to name and discover the three AgentCore runtimes as <prefix>_claude, <prefix>_codex, <prefix>_kiro.
-# agentcore-deploy creates <prefix>_<harness> runtimes; old ones are left in place.
-# Characters: letters, digits and underscores only ([A-Za-z][A-Za-z0-9_]*) — no hyphens.
-# Use underscores instead of hyphens, e.g. "my_deployment" not "my-deployment".
-AGENTCORE_RUNTIME_NAME_PREFIX = mchc
-
-# IAM execution role name that agentcore-deploy creates or refreshes for runtime execution.
-# agentcore-deploy creates a role under the new name; the old one is left in place.
-# Characters: [\w+=,.@-] (letters, digits, +=,.@-), length 1-64.
-AGENTCORE_EXECUTION_ROLE_NAME = MchcBedrockAgentCoreRuntimeRole
-
-# Name of the inline IAM policy that agentcore-deploy writes onto the execution role.
-# agentcore-deploy adds a policy under the new name; delete the old one by hand.
-# Characters: [\w+=,.@-] (letters, digits, +=,.@-), length 1-128.
-AGENTCORE_INLINE_POLICY_NAME = MchcAgentCoreRuntime
-
-# Tag and description prefix applied to AWS resources created by agentcore-deploy.
-# Renaming it does not rename existing resources: the tag applies to resources created
-# afterwards, and agentcore-deploy updates existing runtimes' descriptions.
-AGENTCORE_APPLICATION_TAG = Multi Coding-Harness Compare
-
-# Optional. Short label for this user: starts with a letter or digit, then letters, digits, or hyphens ([a-z0-9][a-z0-9-]*).
-# With AGENTCORE_ISOLATION = per-user it also scopes runtime and role names.
-# Unset (commented out) keeps the original S3 layout — no per-user prefix is added.
-# Uncomment and set when you need per-user isolation within a shared deployment.
-# Restart; existing AgentCore objects remain under the old namespace.
-# USER_NAMESPACE = yourlogin
-
-# Isolation mode for AgentCore resource names: shared (default) or per-user.
-# shared (default): all users share role and runtime names.
-# per-user: agentcore-deploy creates role/runtime names suffixed with USER_NAMESPACE;
-#           the execution role's S3 scope narrows to the user's prefix.
-#           Changing to per-user needs agentcore-deploy, then restart.
-# AGENTCORE_ISOLATION = shared
-
-# Optional. Pin an existing IAM role ARN to use as-is; its policies are never refreshed by agentcore-deploy.
-# agentcore-deploy: a pinned role is used as-is and its policies are not refreshed.
-# AGENTCORE_EXECUTION_ROLE_ARN = arn:aws:iam::123456789012:role/YOUR_ROLE
-
-# Optional. Expected AWS account ID; lets doctor flag cached AgentCore runtime ARNs from another account.
-# When the account changes, run agentcore-deploy in the new account to redeploy runtimes there.
-# AWS_ACCOUNT_ID = 123456789012
-
-
-# ══ Models (Bedrock inference profiles enabled in AWS_REGION for this account) ══════════
-# Bedrock inference profile IDs for scoring, test planning, and default harness models.
-
-# Bedrock inference profile that scores harness implementations.
-# Unset: scoring and acceptance-test generation are unavailable.
+# Scores each harness's implementation; unset turns scoring and acceptance tests off.
 JUDGE_MODEL = us.anthropic.claude-sonnet-4-6
 
-# Bedrock inference profile that plans acceptance tests; unset falls back to JUDGE_MODEL.
+# Plans the acceptance tests; unset uses JUDGE_MODEL.
 PLANNING_MODEL = us.anthropic.claude-opus-5
 
-# Default Bedrock model for Claude Code runs (harnesses.claude.model); unset uses the CLI's native default.
-# CLAUDE_MODEL = us.anthropic.claude-sonnet-4-6
-# Default Bedrock model for Codex runs (harnesses.codex.model); unset uses the CLI's native default.
-# CODEX_MODEL  = us.openai.gpt-5.6-sol
-# Default model for Kiro runs (harnesses.kiro.model); unset uses the CLI's native default.
-# KIRO_MODEL   = claude-sonnet-5
+# GitHub Copilot's default model; keep it set, since Copilot has no model of its own on Bedrock.
+# Any model Bedrock serves through the Anthropic Messages API (Claude Haiku 4.5, Opus 4.7 and
+# later) or an OpenAI-compatible API: OpenAI GPT and gpt-oss, Qwen, DeepSeek, Mistral, Kimi,
+# GLM, MiniMax, Nemotron, Gemma, Grok, ... for example us.openai.gpt-5.6-sol or
+# qwen.qwen3-coder-480b-a35b-v1:0. Not one offered only through InvokeModel or Converse (Claude
+# Sonnet 4.6 and earlier, Amazon Nova, Meta Llama). Each Copilot slot can pick any such model.
+COPILOT_MODEL = us.anthropic.claude-sonnet-5-5
+
+# How GitHub Copilot works through a task:
+#   autopilot = works until the task is done, approving its own tool use in the sandbox (default)
+#   agent     = sends its permission prompts to AUTO_APPROVE
+COPILOT_MODE = autopilot
+
+# ── 1C · SERVICE, STORAGE AND AGENTCORE NAMES ─────────────────────────────────────────────────
+# These work as shipped. Keep them identical on every workstation sharing this AWS account, so
+# all of them find the same IAM role and AgentCore runtimes (one set for the whole team).
+# For a SEPARATE deployment in the same account, change SERVICE_PORT, the runtime name prefix,
+# the role and policy names and both S3 URIs; otherwise agentcore-deploy updates the shared
+# runtimes in place. For per-user names inside one shared deployment, see 3A.
+
+# Local port of the API server and the UI.
+SERVICE_PORT = 8765
+
+# Local folder for the SQLite store, run workspaces, logs and access token, relative to this
+# file. Keep it on a local disk (not iCloud, Dropbox, OneDrive or a network share); moving it
+# abandons warm AgentCore sessions and local history.
+DATA_DIR = .arena
+
+# Where finished comparisons are archived; ones archived under a previous URI are no longer
+# readable here.
+ARTIFACT_S3_URI = s3://${S3_BUCKET}/output/mchc/
+
+# AgentCore job, result and bundle transfer objects [deploy: bundles and the role's S3 scope
+# follow this prefix].
+AGENTCORE_TRANSFER_S3_URI = s3://${S3_BUCKET}/code/ai-coding-assistant-agcore-runtime/
+
+# Names the four AgentCore runtimes <prefix>_claude, _codex, _kiro and _copilot [deploy: a new
+# prefix creates new runtimes; the old ones stay]. Letters, digits and underscores only
+# ([A-Za-z][A-Za-z0-9_]*, no hyphens), at most 40 characters: my_deployment, not my-deployment.
+AGENTCORE_RUNTIME_NAME_PREFIX = mchc
+
+# The IAM execution role agentcore-deploy creates or refreshes [deploy: a new name creates a new
+# role; the old one stays]. Characters [\w+=,.@-], 1-64.
+AGENTCORE_EXECUTION_ROLE_NAME = MchcBedrockAgentCoreRuntimeRole
+
+# The inline policy agentcore-deploy writes onto that role [deploy: a new name adds a policy;
+# delete the old one by hand]. Characters [\w+=,.@-], 1-128.
+AGENTCORE_INLINE_POLICY_NAME = MchcAgentCoreRuntime
+
+# Tag and description prefix of the AWS resources agentcore-deploy creates [deploy: applies to
+# resources created afterwards; existing runtimes' descriptions are updated].
+AGENTCORE_APPLICATION_TAG = Multi Coding-Harness Compare
+
+# ── 1D · HARNESS VERSIONS [deploy] ────────────────────────────────────────────────────────────
+# The versions the AgentCore runtimes install (native runs use the CLIs on this workstation).
+# To upgrade in place, change a version and run ./bootstrap.sh --deploy; until then preflight
+# reports the change (exit 41).
+
+# Claude Code version (not the claude-agent-sdk version); the deploy installs the
+# claude-agent-sdk release that bundles it.
+CLAUDE_HARNESS_VERSION = 2.1.259
+# Newer: latest on 2026-11-20, bundled by claude-agent-sdk 0.2.186. To use it, comment out the
+# line above and uncomment this one.
+# CLAUDE_HARNESS_VERSION = 2.1.329
+
+# Codex CLI version; the deploy installs @openai/codex@<version>-linux-arm64.
+CODEX_HARNESS_VERSION = 0.154.0
+# Newer: latest stable on 2026-11-20. To use it, comment out the line above and uncomment this.
+# CODEX_HARNESS_VERSION = 0.171.0
+
+# Kiro CLI version; the deploy downloads that version's Kiro CLI zip.
+KIRO_HARNESS_VERSION = 2.21.3
+# Newer: latest on 2026-11-20 (the app runs Kiro 3.x on its V2 ACP engine). To use it, comment
+# out the line above and uncomment this one.
+# KIRO_HARNESS_VERSION = 3.5.0
+
+# GitHub Copilot CLI version; the deploy downloads @github/copilot-linux-arm64@<version> from the
+# npm registry and verifies it against the registry's published sha512.
+COPILOT_HARNESS_VERSION = 1.0.114
+# Newer: latest on 2026-11-24. To use it, comment out the line above and uncomment this one.
+# COPILOT_HARNESS_VERSION = 1.0.115
 
 
-# ══ Optional — uncomment and set only what you need ══════════════════════════════════════
-# Fine-grained controls; safe to leave untouched for most deployments.
+# ╔════════════════════════════════════════════════════════════════════════════════════════════╗
+# ║                                                                                            ║
+# ║   SECTION 2 OF 3  ·  OPTIONAL, NICE TO HAVE                                                ║
+# ║   Bring your own setup into every run: skills, MCP servers, steering,                      ║
+# ║   plugins, a shared team setup and each harness's default model.                           ║
+# ║                                                                                            ║
+# ╚════════════════════════════════════════════════════════════════════════════════════════════╝
+# Everything here is commented out: delete the leading "# " of a key to use it. Path values are
+# comma-separated and accept ~ and globs (*, ?, [...]); preflight warns about a pattern that
+# matches nothing.
 
-# ── CLI paths ────────────────────────────────────────────────────────────────────────────
-# Absolute paths to harness CLI executables when they are not on the service's PATH.
-# Optional on any runtime; set only when the CLI is not already on the service's PATH.
-# Restart only.
-# Claude Code executable path, when claude is not on the service's PATH.
-# CLAUDE_CLI_PATH = /absolute/path/to/claude
-# Codex CLI executable path, when codex is not on the service's PATH.
-# CODEX_CLI_PATH  = /absolute/path/to/codex
-# Kiro CLI executable path, when kiro-cli is not on the service's PATH.
-# KIRO_CLI_PATH   = /absolute/path/to/kiro-cli
-
-# ── Dedicated HOME templates ──────────────────────────────────────────────────────────────
-# Directory copied whole into each run's private HOME before the run starts.
-# IMPORTANT: each configured *_HOME_TEMPLATE directory MUST exist on this workstation;
-# a missing template blocks every run attempt with a clear error.  Create the directory
-# first, or remove the key from deploy.properties.  Restart only.
-# Directory copied into each Claude Code run's private HOME before the run starts.
-# CLAUDE_HOME_TEMPLATE = .arena/credential-templates/claude
-# Directory copied into each Codex run's private HOME before the run starts.
-# Needed on agentcore unless HARNESS_CONFIG_DEFAULT_CHOICE = default or CODEX_CONFIG_S3_URI
-# provides the config; preflight's codex-provider-config check produces the exact command
-# to create this template when it is missing.
-# CODEX_HOME_TEMPLATE  = .arena/credential-templates/codex
-# Directory copied into each Kiro run's private HOME.
-# When KIRO_AUTH = login-in-home, place data.sqlite3 from `kiro-cli login` inside it at:
-#   .local/share/kiro-cli/data.sqlite3
-# When KIRO_AUTH = copy-host-login, the template supplies non-secret config only; the
-# login is always copied from this workstation's Kiro data dir, not from the template.
-# KIRO_HOME_TEMPLATE   = .arena/credential-templates/kiro
-
-# ── Harness configuration ──────────────────────────────────────────────────────────────────
-# Per-harness config-directory, copy allowlist, overlay, and environment passthrough settings.
-# The workstation config directory (CLAUDE_CONFIG_DIR etc.) is only read when the effective
-# configuration choice is "default": on native runs by default, or on agentcore runs when
-# HARNESS_CONFIG_DEFAULT_CHOICE = default. On agentcore runs the default is "overrides", so
-# harnesses use only the explicit paths (H_SKILLS_DIRS, H_STEERING_FILES, H_MCP_CONFIG), the
-# S3 prefix (H_CONFIG_S3_URI), or the HOME template; the workstation folder is never read.
-# All keys in this section need a restart.
-
-# Default configuration choice applied to each run that does not specify its own.
-#   default   = copy the workstation config dir (H_CONFIG_DIR) plus explicit files
-#   overrides = only explicit files (H_SKILLS_DIRS / H_STEERING_FILES / H_MCP_CONFIG /
-#               H_CONFIG_S3_URI); workstation folder is never read
-#   none      = clean HOME; no operator config at all
-# Unset: "overrides" when RUNTIME = agentcore, "default" otherwise (native).
-# The UI preselects the effective default for each harness: "overrides" on agentcore,
-# "default" on native, or the value of this key when set.
+# ── 2A · WHICH SETUP EACH RUN STARTS FROM ─────────────────────────────────────────────────────
+# A run's private HOME starts from one of these; the UI preselects it and a comparison can
+# change it:
+#   default   = this workstation's config folder for the harness (2E, 3F), plus 2B-2D and 2F
+#   overrides = only 2B-2D and 2F; the workstation folder is never read
+#   none      = a clean HOME with no operator setup at all
+# Unset: overrides on agentcore, default on native.
 # HARNESS_CONFIG_DEFAULT_CHOICE = overrides
 
-# Workstation config directories each harness reads defaults from.
-# Read only when the effective configuration choice is "default" (native runs, or on agentcore
-# when HARNESS_CONFIG_DEFAULT_CHOICE = default); on agentcore runs with "overrides" (the default)
-# or "none", this directory is never read and the value has no effect.
-# Workstation config directory Claude Code reads defaults from (default: $CLAUDE_CONFIG_DIR or ~/.claude).
-# CLAUDE_CONFIG_DIR = ~/.claude
-# Workstation config directory Codex reads defaults from (default: $CODEX_HOME or ~/.codex).
-# CODEX_CONFIG_DIR  = ~/.codex
-# Workstation config directory Kiro reads defaults from (default: ~/.kiro).
-# KIRO_CONFIG_DIR   = ~/.kiro
-# Comma-separated paths (relative to config dir) added to / removed from the copy allowlist.
-# Read only for native runs, or on agentcore when a comparison chooses "default" or
-# HARNESS_CONFIG_DEFAULT_CHOICE = default.
-# Comma-separated paths added to the Claude config copy allowlist (relative to CLAUDE_CONFIG_DIR).
-# CLAUDE_CONFIG_INCLUDE = plugins/
-# Comma-separated paths added to the Codex config copy allowlist (relative to CODEX_CONFIG_DIR).
-# CODEX_CONFIG_INCLUDE  = custom/
-# Comma-separated paths added to the Kiro config copy allowlist (relative to KIRO_CONFIG_DIR).
-# KIRO_CONFIG_INCLUDE   = extra/
-# Read only for native runs, or on agentcore when a comparison chooses "default" or
-# HARNESS_CONFIG_DEFAULT_CHOICE = default.
-# Comma-separated paths (or mcp:<name>) removed from the Claude config copy allowlist.
-# CLAUDE_CONFIG_EXCLUDE = agents/,mcp:my-large-server
-# Comma-separated paths (or mcp:<name>) removed from the Codex config copy allowlist.
-# CODEX_CONFIG_EXCLUDE  = prompts/
-# Comma-separated paths (or mcp:<name>) removed from the Kiro config copy allowlist.
-# KIRO_CONFIG_EXCLUDE   = hooks/
-# Extra skills directories, steering files, and MCP configs overlaid into each run.
-# All path values accept ~ (home expansion) and glob wildcards (*, ?, [...]).
-# Directories in STEERING_FILES are expanded to all *.md files inside them.
-# Unmatched patterns are reported by preflight (warn) and in the run's setup detail.
-# Comma-separated directories (or glob patterns) whose skill folders are overlaid into each Claude Code run.
-# CLAUDE_SKILLS_DIRS    = /path/to/shared/skills,~/more-skills/*
-# Comma-separated directories (or glob patterns) whose skill folders are overlaid into each Codex run.
-# CODEX_SKILLS_DIRS     = /path/to/shared/skills
-# Comma-separated directories (or glob patterns) whose skill folders are overlaid into each Kiro run.
-# KIRO_SKILLS_DIRS      = /path/to/shared/skills
-# Comma-separated files, directories, or globs copied as .claude/rules/ steering entries.
-# Directories are expanded to all *.md files inside them.
+# ── 2B · SKILLS ───────────────────────────────────────────────────────────────────────────────
+# Directories (or globs) whose skill folders are added to every run of that harness.
+# Claude Code
+# CLAUDE_SKILLS_DIRS = /path/to/shared/skills,~/more-skills/*
+# Codex
+# CODEX_SKILLS_DIRS = /path/to/shared/skills
+# Kiro
+# KIRO_SKILLS_DIRS = /path/to/shared/skills
+# GitHub Copilot
+# COPILOT_SKILLS_DIRS = /path/to/shared/skills
+
+# ── 2C · MCP SERVERS ──────────────────────────────────────────────────────────────────────────
+# A file (or glob) of MCP server definitions merged into every run's own MCP configuration.
+# Claude Code: JSON with an "mcpServers" key, merged into .claude.json
+# CLAUDE_MCP_CONFIG = /path/to/mcp.json
+# Codex: TOML with [mcp_servers], merged into config.toml
+# CODEX_MCP_CONFIG = /path/to/mcp.toml
+# Kiro: JSON merged into .kiro/settings/mcp.json
+# KIRO_MCP_CONFIG = /path/to/mcp.json
+# GitHub Copilot: JSON with an "mcpServers" key, merged into .copilot/mcp-config.json
+# COPILOT_MCP_CONFIG = /path/to/mcp.json
+
+# ── 2D · STEERING AND INSTRUCTIONS ────────────────────────────────────────────────────────────
+# Files, folders (every *.md inside) or globs added to every run as standing instructions.
+# Claude Code: .claude/rules/ entries
 # CLAUDE_STEERING_FILES = /path/to/CLAUDE.md,~/steering/*.md
-# Comma-separated files, directories, or globs merged as AGENTS.md steering entries into each Codex run.
-# CODEX_STEERING_FILES  = /path/to/AGENTS.md
-# Comma-separated files, directories, or globs merged as .kiro/steering entries into each Kiro run.
-# KIRO_STEERING_FILES   = /path/to/AGENTS.md
-# JSON file (or glob) with an 'mcpServers' key merged into each Claude Code run's .claude.json.
-# CLAUDE_MCP_CONFIG     = /path/to/mcp.json
-# TOML file (or glob) with [mcp_servers] merged into each Codex run's config.toml.
-# CODEX_MCP_CONFIG      = /path/to/mcp.toml
-# JSON file (or glob) merged into each Kiro run's .kiro/settings/mcp.json.
-# KIRO_MCP_CONFIG       = /path/to/mcp.json
-# S3 prefix synced read-only into each run's HOME config dir (before explicit overrides).
-# s3://bucket/prefix/ synced read-only into each Claude Code run's HOME config dir before the run.
-# CLAUDE_CONFIG_S3_URI  = s3://${S3_BUCKET}/config/claude/
-# s3://bucket/prefix/ synced read-only into each Codex run's HOME config dir before the run.
-# CODEX_CONFIG_S3_URI   = s3://${S3_BUCKET}/config/codex/
-# s3://bucket/prefix/ synced read-only into each Kiro run's HOME config dir before the run.
-# KIRO_CONFIG_S3_URI    = s3://${S3_BUCKET}/config/kiro/
-# Reuse the installed CLI's setup on the native runtime (true/false; default false).
-# true/false (default false): reuse the installed Claude executable and provider config on the native runtime.
-# CLAUDE_INHERIT_HOST_SETUP = false
-# true/false (default false): reuse the installed Codex executable and provider config on the native runtime.
-# CODEX_INHERIT_HOST_SETUP  = false
-# Not supported for Kiro; the feature is limited to claude and codex. Leave unset.
-# KIRO_INHERIT_HOST_SETUP   = false
-# Environment variable names forwarded to each harness.
-# Defaults: ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN / OPENAI_API_KEY / (empty)
-# Comma-separated env var names forwarded to Claude Code (default: ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN).
-# CLAUDE_ENV_PASSTHROUGH = ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN
-# Comma-separated env var names forwarded to Codex (default: OPENAI_API_KEY).
-# CODEX_ENV_PASSTHROUGH  = OPENAI_API_KEY
-# Comma-separated env var names forwarded to Kiro (default: empty).
-# KIRO_ENV_PASSTHROUGH   =
+# Codex: merged as AGENTS.md entries
+# CODEX_STEERING_FILES = /path/to/AGENTS.md
+# Kiro: .kiro/steering entries
+# KIRO_STEERING_FILES = /path/to/AGENTS.md
+# GitHub Copilot: .copilot/instructions/<name>.instructions.md files
+# COPILOT_STEERING_FILES = /path/to/AGENTS.md
 
-# ── Image build sources and versions (all need agentcore-deploy) ──────────────────────────
-# How agentcore-deploy selects and builds each harness version for the AgentCore bundle.
-#   pinned    = the version set below (default; reproducible)
-#   installed = the version installed on this workstation, built for arm64
-#   latest    = the latest published version from the registry
-# installed and latest apply only when that harness's version line below is commented out;
-# both need an approved plan (deploy/agentcore-deploy.sh plan, then --approve TOKEN).
-# pinned | installed | latest: how the Claude Code version for the AgentCore bundle is selected.
-# CLAUDE_HARNESS_SOURCE = pinned
-# pinned | installed | latest: how the Codex version for the AgentCore bundle is selected.
-# CODEX_HARNESS_SOURCE  = pinned
-# pinned | installed | latest: how the Kiro version for the AgentCore bundle is selected.
-# KIRO_HARNESS_SOURCE   = pinned
-# Harness versions for the AgentCore runtimes; everything a bundle installs is derived from
-# them. To upgrade a harness in place, change its version and run ./bootstrap.sh --deploy
-# (until then preflight reports the change with exit 41).
-# Claude Code version (not the claude-agent-sdk version): the deploy installs the
-# claude-agent-sdk release that bundles this Claude Code.
-CLAUDE_HARNESS_VERSION = 2.1.259
-# Latest on 2026-11-20, bundled by claude-agent-sdk 0.2.186; to use it, comment out the line above
-# and uncomment this one.
-# CLAUDE_HARNESS_VERSION = 2.1.329
-# Codex CLI version: the deploy installs @openai/codex@<version>-linux-arm64.
-CODEX_HARNESS_VERSION = 0.154.0
-# Latest stable on 2026-11-20; to use it, comment out the line above and uncomment this one.
-# CODEX_HARNESS_VERSION = 0.171.0
-# Kiro CLI version: the deploy downloads that version's Kiro CLI zip.
-KIRO_HARNESS_VERSION = 2.21.3
-# Latest on 2026-11-20 (the app runs Kiro 3.x on its V2 ACP engine); to use it, comment out the
-# line above and uncomment this one.
-# KIRO_HARNESS_VERSION = 3.5.0
-# When true, agentcore-deploy bakes a non-secret snapshot of this workstation's harness
-# configuration into the bundle as fallback defaults for the in-VM bootstrap.
-# false (default) | true: when true, bakes this workstation's non-secret harness config snapshot into the bundle.
-# HARNESS_IMAGE_WORKSTATION_CONFIG = false
-# Comma-separated https hostnames downloads may come from (default covers all vendors).
-# HARNESS_TRUSTED_SOURCES = registry.npmjs.org,pypi.org,files.pythonhosted.org,desktop-release.q.us-east-1.amazonaws.com
-# Must be a host in HARNESS_TRUSTED_SOURCES.
-# URL template for downloading Kiro into the AgentCore bundle; {version} and {arch} are substituted.
-# KIRO_DOWNLOAD_URL = https://desktop-release.q.us-east-1.amazonaws.com/{version}/kirocli-{arch}-linux.zip
+# ── 2E · PLUGINS AND MORE FROM THIS WORKSTATION ───────────────────────────────────────────────
+# With the "default" setup (2A), each run copies an allowlist of the harness's config folder
+# (its skills, agents, rules, settings, ...). Add more to it here, as paths relative to that
+# folder; Claude Code's installed plugins (plugins/) are copied only when added here.
+# Claude Code (~/.claude)
+# CLAUDE_CONFIG_INCLUDE = plugins/
+# Codex (~/.codex)
+# CODEX_CONFIG_INCLUDE = custom/
+# Kiro (~/.kiro)
+# KIRO_CONFIG_INCLUDE = extra/
+# GitHub Copilot (~/.copilot)
+# COPILOT_CONFIG_INCLUDE = extra/
 
-# ── Customer-managed KMS key (agentcore-deploy) ───────────────────────────────────────────
-# Optional SSE-KMS on the AgentCore transfer bucket; agentcore-deploy grants the execution role kms:Decrypt and kms:GenerateDataKey.
-# Customer-managed KMS key ARN for SSE-KMS encryption of the AgentCore transfer bucket.
+# ── 2F · SHARED TEAM SETUP FROM S3 ────────────────────────────────────────────────────────────
+# An s3://bucket/prefix/ synced read-only into every run's harness config folder before 2B-2D,
+# so a team shares one setup; it also works on agentcore, where workstation folders are not read.
+# Claude Code
+# CLAUDE_CONFIG_S3_URI = s3://${S3_BUCKET}/config/claude/
+# Codex
+# CODEX_CONFIG_S3_URI = s3://${S3_BUCKET}/config/codex/
+# Kiro
+# KIRO_CONFIG_S3_URI = s3://${S3_BUCKET}/config/kiro/
+# GitHub Copilot
+# COPILOT_CONFIG_S3_URI = s3://${S3_BUCKET}/config/copilot/
+
+# ── 2G · DEFAULT MODEL PER HARNESS ────────────────────────────────────────────────────────────
+# The model a run uses when its slot names none; unset uses the CLI's own default. Any slot can
+# still pick another listed model. GitHub Copilot's default is COPILOT_MODEL (1B).
+# Claude Code: a Bedrock model ID
+# CLAUDE_MODEL = us.anthropic.claude-sonnet-4-6
+# Codex: a Bedrock model ID
+# CODEX_MODEL = us.openai.gpt-5.6-sol
+# Kiro: a Kiro model name, not a Bedrock ID
+# KIRO_MODEL = claude-sonnet-5
+
+# ── 2H · PLUGINS FOR EVERY NEW COMPARISON ─────────────────────────────────────────────────────
+# Comma-separated plugin sources added to every new comparison by default. The UI prefills the
+# Plugins textarea with this list; each comparison can add or remove plugins before submitting.
+# Each source may be: owner/repo, any https or ssh git URL, a /tree/REF/PATH URL, SOURCE#REF,
+# NAME@SOURCE, NAME@MARKETPLACE, or a pasted /plugin … CLI command. Plugins are fetched fresh at
+# comparison creation and pinned to the commit fetched. Every harness receives each plugin's
+# skills and MCP servers; Claude Code also receives commands, agents and hooks. Plugins must be
+# trusted: their MCP servers and hooks run with the harness's own permissions.
+# PLUGINS = openai/openai-developers-for-claude,https://github.com/softaworks/agent-toolkit
+
+
+# ╔════════════════════════════════════════════════════════════════════════════════════════════╗
+# ║                                                                                            ║
+# ║   SECTION 3 OF 3  ·  OPTIONAL, ADVANCED                                                    ║
+# ║   Everything else. The defaults suit most deployments; leave this section                  ║
+# ║   alone unless a preflight fix, or your setup, names one of these keys.                    ║
+# ║                                                                                            ║
+# ╚════════════════════════════════════════════════════════════════════════════════════════════╝
+# Everything here is commented out: delete the leading "# " of a key to use it.
+
+# ── 3A · PER-USER ISOLATION AND ACCOUNT CHECK (agentcore) ─────────────────────────────────────
+# Give each operator their own role and runtime names inside one shared deployment.
+# A short label for this user: a lowercase letter or digit, then lowercase letters, digits or
+# hyphens ([a-z0-9][a-z0-9-]*). Set, it prefixes this user's S3 objects and, with per-user
+# isolation, the runtime and role names; unset keeps the original S3 layout. After a change,
+# existing AgentCore objects stay under the old namespace.
+# USER_NAMESPACE = yourlogin
+# shared (default): every user shares the role and runtime names. per-user: agentcore-deploy
+# suffixes them with USER_NAMESPACE and narrows the role's S3 scope [deploy, then restart].
+# AGENTCORE_ISOLATION = shared
+# The AWS account you expect; lets doctor flag cached runtimes from another account. After an
+# account change, run agentcore-deploy in the new account [deploy].
+# AWS_ACCOUNT_ID = 123456789012
+
+# ── 3B · PIN EXISTING AWS RESOURCES (agentcore) ───────────────────────────────────────────────
+# Use existing resources as they are, instead of the ones agentcore-deploy names and manages.
+# An existing IAM role, used as is: agentcore-deploy never refreshes its policies [deploy].
+# AGENTCORE_EXECUTION_ROLE_ARN = arn:aws:iam::123456789012:role/YOUR_ROLE
+# Runtime ARNs used directly, skipping discovery by AGENTCORE_RUNTIME_NAME_PREFIX, for example
+# runtimes shared across accounts or namespaces. Claude Code:
+# CLAUDE_RUNTIME_ARN = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_claude-SUFFIX
+# Codex
+# CODEX_RUNTIME_ARN = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_codex-SUFFIX
+# Kiro
+# KIRO_RUNTIME_ARN = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_kiro-SUFFIX
+# GitHub Copilot
+# COPILOT_RUNTIME_ARN = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_copilot-SUFFIX
+# A customer-managed KMS key for SSE-KMS on the transfer bucket; agentcore-deploy grants the
+# execution role kms:Decrypt and kms:GenerateDataKey on it [deploy].
 # AGENTCORE_TRANSFER_KMS_KEY_ARN = arn:aws:kms:us-east-1:123456789012:key/YOUR_KEY_ID
 
-# ── AWS credential file overrides ─────────────────────────────────────────────────────────
-# Needed only when AWS config/credentials files are not in the default locations.
-# Restart only.
-# Path to the AWS config file, overriding the default ~/.aws/config.
-# AWS_CONFIG_FILE       = /path/to/aws/config
-# Path to the AWS credentials file, overriding the default ~/.aws/credentials.
-# AWS_SHARED_CREDS_FILE = /path/to/aws/credentials
-
-# ── Codex provider ────────────────────────────────────────────────────────────────────────
-# Restart only.
-# Codex model provider: amazon-bedrock (default) or amazon-bedrock-runtime.
-# Env var MCHC_CODEX_PROVIDER is also honoured as a fallback when this key is unset.
+# ── 3C · MODEL ENDPOINTS ──────────────────────────────────────────────────────────────────────
+# Where GitHub Copilot and Codex send model requests.
+# GitHub Copilot: unset (recommended), each model goes to the Bedrock runtime in AWS_REGION at
+# the API that serves it, and Copilot's provider type follows the model:
+#   Claude, through the Anthropic Messages API:
+#     https://bedrock-runtime.${AWS_REGION}.amazonaws.com/anthropic
+#   OpenAI GPT-5 and later through the Responses API, any other model through Chat Completions:
+#     https://bedrock-runtime.${AWS_REGION}.amazonaws.com/openai/v1
+# Set it only to send every Copilot model to one endpoint, such as a gateway, or a bedrock-mantle
+# URL for a model the Bedrock runtime does not serve; every chosen model must be served there.
+# COPILOT_PROVIDER_BASE_URL = https://bedrock-mantle.${AWS_REGION}.api.aws/openai/v1
+# Codex's model provider: amazon-bedrock (default) or amazon-bedrock-runtime; the environment
+# variable MCHC_CODEX_PROVIDER is used when this is unset.
 # CODEX_PROVIDER = amazon-bedrock
 
-# ── Pin AgentCore runtime ARNs (restart only) ─────────────────────────────────────────────
-# Optional. Pin runtime ARNs directly to skip discovery by name; useful when sharing runtimes across accounts or namespaces.
-# Optional. Pin the Claude AgentCore runtime ARN; skips discovery by AGENTCORE_RUNTIME_NAME_PREFIX.
-# CLAUDE_RUNTIME_ARN = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_claude-SUFFIX
-# Optional. Pin the Codex AgentCore runtime ARN; skips discovery by AGENTCORE_RUNTIME_NAME_PREFIX.
-# CODEX_RUNTIME_ARN  = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_codex-SUFFIX
-# Optional. Pin the Kiro AgentCore runtime ARN; skips discovery by AGENTCORE_RUNTIME_NAME_PREFIX.
-# KIRO_RUNTIME_ARN   = arn:aws:bedrock-agentcore:${AWS_REGION}:${AWS_ACCOUNT_ID}:runtime/mchc_kiro-SUFFIX
+# ── 3D · CLI LOCATIONS (native) ───────────────────────────────────────────────────────────────
+# Absolute paths, for a CLI that is not on the service's PATH.
+# Claude Code
+# CLAUDE_CLI_PATH = /absolute/path/to/claude
+# Codex
+# CODEX_CLI_PATH = /absolute/path/to/codex
+# Kiro
+# KIRO_CLI_PATH = /absolute/path/to/kiro-cli
+# GitHub Copilot. Install it from the npm registry (registry.npmjs.org) at the version AgentCore
+# runs, and upgrade the same way: npm install -g @github/copilot@<COPILOT_HARNESS_VERSION>
+# COPILOT_CLI_PATH = /absolute/path/to/copilot
+
+# ── 3E · RUN HOME AND CREDENTIALS ─────────────────────────────────────────────────────────────
+# What each run's private HOME holds besides the setup in section 2.
+# A HOME template is a folder copied whole into each run's private HOME. It MUST exist on this
+# workstation: a missing template blocks every run. Claude Code:
+# CLAUDE_HOME_TEMPLATE = .arena/credential-templates/claude
+# Codex: needed on agentcore unless the "default" setup (2A) or CODEX_CONFIG_S3_URI (2F) supplies
+# its provider config; preflight's codex-provider-config check prints the command to create it.
+# CODEX_HOME_TEMPLATE = .arena/credential-templates/codex
+# Kiro: with KIRO_AUTH login-in-home, put data.sqlite3 from `kiro-cli login` inside it at
+# .local/share/kiro-cli/data.sqlite3; with copy-host-login it supplies settings only.
+# KIRO_HOME_TEMPLATE = .arena/credential-templates/kiro
+# GitHub Copilot: Copilot reads the .copilot/ folder in it.
+# COPILOT_HOME_TEMPLATE = .arena/credential-templates/copilot
+# Environment variable names forwarded to each harness (comma-separated). Claude Code's
+# default: ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN
+# CLAUDE_ENV_PASSTHROUGH = ANTHROPIC_API_KEY,CLAUDE_CODE_OAUTH_TOKEN
+# Codex's default: OPENAI_API_KEY
+# CODEX_ENV_PASSTHROUGH = OPENAI_API_KEY
+# Kiro's default: none
+# KIRO_ENV_PASSTHROUGH =
+# GitHub Copilot's default: COPILOT_PROVIDER_API_KEY, the Amazon Bedrock API key `start` asks for;
+# keep it in the list. Copilot keeps forwarded names out of its shell and MCP servers.
+# COPILOT_ENV_PASSTHROUGH = COPILOT_PROVIDER_API_KEY
+# Reuse this workstation's installed CLI and its provider config on the native runtime
+# (true or false, default false). Claude Code:
+# CLAUDE_INHERIT_HOST_SETUP = false
+# Codex
+# CODEX_INHERIT_HOST_SETUP = false
+# Kiro: not supported, leave it unset.
+# KIRO_INHERIT_HOST_SETUP = false
+
+# ── 3F · WORKSTATION CONFIG FOLDERS ───────────────────────────────────────────────────────────
+# Read only with the "default" setup (2A). Set a folder only when it is not in its usual place;
+# the *_CONFIG_EXCLUDE keys drop paths (or mcp:<name> servers) from the folder's copy allowlist.
+# Claude Code folder (default: $CLAUDE_CONFIG_DIR or ~/.claude)
+# CLAUDE_CONFIG_DIR = ~/.claude
+# Codex folder (default: $CODEX_HOME or ~/.codex)
+# CODEX_CONFIG_DIR = ~/.codex
+# Kiro folder (default: ~/.kiro)
+# KIRO_CONFIG_DIR = ~/.kiro
+# GitHub Copilot folder (default: $COPILOT_HOME or ~/.copilot). Copied: settings.json,
+# copilot-instructions.md, mcp-config.json, instructions/, agents/, skills/, hooks/; never
+# config.json (accounts, trusted folders) or providers.json (keys).
+# COPILOT_CONFIG_DIR = ~/.copilot
+# Claude Code: paths (or mcp:<name>) left out of the copy
+# CLAUDE_CONFIG_EXCLUDE = agents/,mcp:my-large-server
+# Codex
+# CODEX_CONFIG_EXCLUDE = prompts/
+# Kiro
+# KIRO_CONFIG_EXCLUDE = hooks/
+# GitHub Copilot
+# COPILOT_CONFIG_EXCLUDE = hooks/
+
+# ── 3G · AGENTCORE IMAGE BUILD [deploy] ───────────────────────────────────────────────────────
+# How agentcore-deploy picks and fetches each harness for the AgentCore bundle.
+# Version source: pinned = the version in 1D (default; reproducible), installed = the version on
+# this workstation built for arm64, latest = the registry's latest. installed and latest apply
+# only when that harness's version line in 1D is commented out, and need an approved plan
+# (deploy/agentcore-deploy.sh plan, then --approve TOKEN). Claude Code:
+# CLAUDE_HARNESS_SOURCE = pinned
+# Codex
+# CODEX_HARNESS_SOURCE = pinned
+# Kiro
+# KIRO_HARNESS_SOURCE = pinned
+# GitHub Copilot
+# COPILOT_HARNESS_SOURCE = pinned
+# true bakes a non-secret snapshot of this workstation's harness config into the bundle, as
+# fallback defaults for the in-VM bootstrap (default false).
+# HARNESS_IMAGE_WORKSTATION_CONFIG = false
+# https hosts downloads may come from; the default covers every vendor (registry.npmjs.org
+# serves Codex and GitHub Copilot).
+# HARNESS_TRUSTED_SOURCES = registry.npmjs.org,pypi.org,files.pythonhosted.org,desktop-release.q.us-east-1.amazonaws.com
+# Kiro download URL template ({version} and {arch} are filled in); its host must be trusted.
+# KIRO_DOWNLOAD_URL = https://desktop-release.q.us-east-1.amazonaws.com/{version}/kirocli-{arch}-linux.zip
+# GitHub Copilot linux-arm64 package URL template ({version} is filled in); its host must be
+# trusted. Unset uses the npm registry tarball and its published sha512; a custom URL is pinned
+# by sha256 at approval.
+# COPILOT_DOWNLOAD_URL = https://registry.npmjs.org/@github/copilot-linux-arm64/-/copilot-linux-arm64-{version}.tgz
+
+# ── 3H · AWS CREDENTIAL FILES ─────────────────────────────────────────────────────────────────
+# Only when the AWS config or credentials file is not in its default place.
+# AWS config file (default: ~/.aws/config)
+# AWS_CONFIG_FILE = /path/to/aws/config
+# AWS credentials file (default: ~/.aws/credentials)
+# AWS_SHARED_CREDS_FILE = /path/to/aws/credentials

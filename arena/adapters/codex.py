@@ -7,6 +7,7 @@ import time
 
 from arena.bridge import ROOT, ask, atomic_json
 from .common import (BRIDGE_SERVER, RPC, HarnessTurnError, codex_command, emit,
+                     plugin_mcp_servers, plugin_mcp_to_codex,
                      session_missing, version)
 
 ALLOW, DENY = "Allow", "Deny"
@@ -169,7 +170,7 @@ class CodexAdapter:
         try:
             started = time.monotonic()
             init = await self.rpc.call("initialize", {
-                "clientInfo": {"name": "mchc", "version": "1.4.0"},
+                "clientInfo": {"name": "mchc", "version": "1.5.0"},
                 "capabilities": {"experimentalApi": True}}, setup_seconds)
             # Remote stdout reaches the host in one buffered flush, so per-event
             # timestamps cannot separate the version check from app-server startup.
@@ -191,6 +192,12 @@ class CodexAdapter:
             for name, server in config.get("mcp_servers", {}).items():
                 if name != "arena":
                     overrides[f"mcp_servers.{name}"] = server
+            # The comparison's plugins: Codex does not load Claude Code plugins, so their
+            # MCP servers join the configured ones (their skills are in HOME already).
+            for name, server in plugin_mcp_servers(self.turn.get("plugins"), plugin_mcp_to_codex,
+                                                   {"arena", *config.get("mcp_servers", {})}, "Codex",
+                                                   set(config.get("env") or [])).items():
+                overrides[f"mcp_servers.{name}"] = server
             # Codex's own approval flow decides what needs approval. With auto_approve,
             # its auto-review agent answers those requests ("Approve for me"); without
             # it, they come to the user. "never" would instead refuse them silently.

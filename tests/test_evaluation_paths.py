@@ -146,12 +146,12 @@ class RunnerEvidenceTests(unittest.IsolatedAsyncioTestCase):
     async def run_check(self, plan, code, log, xml=None):
         observed = []
 
-        async def execute(name, execution, acceptance, regression, command, cancellation=None):
+        async def execute(name, execution, acceptance, regression, command, cancellation=None, root=None, **_):
             observed.append(command)
             if name.startswith("arena-prepare-"):
                 return 0, "tools ready", ""
             if xml is not None:
-                (execution.parent / "reports/behavior.xml").write_text(xml)
+                ((root or execution.parent) / "reports/behavior.xml").write_text(xml)
             return code, log, ""
 
         with patch("arena.native_sandbox.Native.check", new=AsyncMock(return_value={})), \
@@ -173,10 +173,11 @@ class RunnerEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(assess_accuracy(plan.model_dump(), result, {"files": []})["score"])
         self.assertIsNone(assess_tests(plan.model_dump(), result)["score"])
         self.assertNotIn("/tmp/cc", commands[-1])
-        self.assertIn(str(self.root / "evidence/acceptance/test_behavior.py"), commands[-1])
+        # Each run of a check reads its own copy of the acceptance files.
+        self.assertRegex(commands[-1], r"/evidence/lanes/copy-\d+/acceptance/test_behavior\.py ")
         self.assertIn("--junitxml=", commands[0])
         self.assertEqual(check["command"], plan.checks[0].command)
-        self.assertEqual(result["environment"]["evaluator_version"], "10")
+        self.assertEqual(result["environment"]["evaluator_version"], "11")
 
     async def test_genuine_assertion_failure_retains_junit_cases_and_failed_status(self):
         result, _ = await self.run_check(self.plan(), 1,

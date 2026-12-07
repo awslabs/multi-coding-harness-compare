@@ -155,6 +155,21 @@ class PreflightTests(unittest.TestCase):
         self.assertNotIn("configuration-loads", checks)
         self.assertEqual(report["gates"], ["human"])
 
+    def test_copilot_model_must_have_an_api_copilot_speaks_and_a_fixed_endpoint_is_flagged(self):
+        report, checks = self.run_preflight()
+        self.assertEqual(checks["copilot-endpoint"]["status"], "pass")
+        self.assertIn("Anthropic Messages API", checks["copilot-endpoint"]["detail"])
+        for model, status, gate in (("us.openai.gpt-5.6-sol", "pass", "none"),
+                                    ("us.anthropic.claude-sonnet-4-6", "fail", "human")):
+            report, checks = self.run_preflight(answers=[*ANSWERS, f"COPILOT_MODEL={model}"])
+            self.assertEqual((checks["copilot-endpoint"]["status"], checks["copilot-endpoint"]["gate"]),
+                             (status, gate), model)
+        report, checks = self.run_preflight(answers=[
+            *ANSWERS, "COPILOT_MODEL=us.anthropic.claude-sonnet-5-5",
+            "COPILOT_PROVIDER_BASE_URL=https://bedrock-runtime.us-east-1.amazonaws.com/anthropic"])
+        self.assertEqual(checks["copilot-endpoint"]["status"], "warn")
+        self.assertIn("/openai/v1", checks["copilot-endpoint"]["fix"])
+
     def test_a_complete_agentcore_configuration_passes_offline(self):
         report, checks = self.run_preflight()
         self.assertTrue(report["ok"], [c for c in report["checks"] if c["status"] == "fail"])
@@ -247,7 +262,7 @@ class PreflightTests(unittest.TestCase):
             "arn": "arn:aws:bedrock-agentcore:us-east-1:999999999999:runtime/mchc_codex-x"}}))
         session = FakeSession(account="111111111111", profiles=["us.anthropic.claude-sonnet-4-6",
                               "us.anthropic.claude-opus-5"], runtimes=["mchc_claude", "mchc_codex",
-                                                                       "mchc_kiro"])
+                                                                       "mchc_kiro", "mchc_copilot"])
         report, checks = self.run_preflight(offline=False, session=session)
         self.assertEqual(checks["agentcore-drift"]["status"], "fail")
         self.assertIn("999999999999", checks["agentcore-drift"]["detail"])

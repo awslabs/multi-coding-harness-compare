@@ -89,6 +89,19 @@ def _failed_evidence(check_id="c1"):
             "environment": {}}
 
 
+def _changing_failures(check_id="c1"):
+    """Failed evidence that fails differently each round, so the stage uses every round."""
+    reasons = iter(["missing greeting", "wrong punctuation", "wrong casing", "extra newline",
+                    "wrong name", "no exit code", "late output"])
+
+    async def verify(*args, **kwargs):
+        evidence = _failed_evidence(check_id)
+        evidence["checks"][0]["log"] = f"1 failed\nAssertionError: {next(reasons)}"
+        return evidence
+    return verify
+
+
+
 # ── Shared setUp ──────────────────────────────────────────────────────────────
 
 class _TestStageBase(unittest.IsolatedAsyncioTestCase):
@@ -497,7 +510,7 @@ class TestLockViolation(unittest.IsolatedAsyncioTestCase):
 
         with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
              patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
+                   side_effect=_changing_failures()):
             plan, stop_reason, test_info = await self.w.run_test_stage(
                 self.run_id, self.task_spec, self.baseline, self.version_dir)
 
@@ -557,7 +570,7 @@ class TestRoundsExhausted(unittest.IsolatedAsyncioTestCase):
 
         with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
              patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
+                   side_effect=_changing_failures()):
             plan, stop_reason, test_info = await self.w.run_test_stage(
                 self.run_id, self.task_spec, self.baseline, self.version_dir)
 

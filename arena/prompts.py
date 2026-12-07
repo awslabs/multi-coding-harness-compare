@@ -66,6 +66,14 @@ When this turn ends, the application locks the test files listed in the manifest
 them in its own isolated sandbox, and sends back any failures for you to fix in the
 implementation.
 
+That re-run uses a fresh copy of your workspace on the user's Mac, with no network and no
+credentials. Before it, each uv project (uv.lock or pyproject.toml) and npm project
+(package-lock.json or package.json) is installed once with its own uv sync or npm ci, so a
+check command may use uv run, uv sync, uvx, npm ci, npm test or npx; requirements.txt
+packages install with pip. Do not rely on other tools from your own machine, on network
+services or on credentials in a check. {local_services} In Python and Node, a server bound to
+port 0 gets a free port from that range in the re-run.
+
 Manifest schema (.mchc-tests.json at workspace root):
 {
   "version": 1,
@@ -110,6 +118,45 @@ def for_participant(task: dict, run: dict) -> dict:
     return {**task, "answers": [a for a in task.get("answers", []) if addressed_to(a, run)]}
 
 
+def mandatory_test(task: dict) -> str:
+    """MANDATORY_TEST with this comparison's port rules."""
+    return MANDATORY_TEST.replace("{local_services}", local_services(task))
+
+
+def local_services(task: dict) -> str:
+    """The port rules every sandbox applies (arena/loopback.py), as a harness must follow them."""
+    low, _, high = task.get("limits", {}).get("loopback_ports", "8000-9000").partition("-")
+    return (f"A local service listens on 127.0.0.1, never on every interface, on a port from {low} "
+            f"to {high}; when ARENA_PORTS is set, use a port it lists. Ports already in use on the "
+            "user's Mac cannot be reached.")
+
+
+def _plugin_block(task: dict) -> str:
+    """A short paragraph listing plugins available for this task, or '' if none.
+
+    Appended to prompts so the harness knows which tools are pre-installed.
+    With no plugins the return value is '' so existing prompt bytes are unchanged.
+    """
+    plugins = task.get("plugins") or []
+    if not plugins:
+        return ""
+    lines = ["PLUGINS INSTALLED FOR THIS TASK: the following plugins are available in your environment. Use whichever fit the task; none is required."]
+    for p in plugins:
+        name = p.get("name", "")
+        # One line each: a description is the repository's text, kept short and flat.
+        desc = " ".join((p.get("description") or "").split())[:200]
+        skills = [s["name"] for s in (p.get("skills") or [])]
+        mcp_names = list((p.get("mcp_servers") or {}).keys())
+        detail_parts = []
+        if skills:
+            detail_parts.append("skills: " + ", ".join(skills))
+        if mcp_names:
+            detail_parts.append("MCP servers: " + ", ".join(mcp_names))
+        detail = " (" + "; ".join(detail_parts) + ")" if detail_parts else ""
+        lines.append(f"  {name} — {desc}{detail}")
+    return "\n" + "\n".join(lines)
+
+
 def effective_prompt(task: dict, phase: str, plan: dict | None = None,
                      readiness_reminder: bool = False, follow_ups: list | None = None,
                      approved_review: dict | None = None) -> str:
@@ -134,8 +181,7 @@ def effective_prompt(task: dict, phase: str, plan: dict | None = None,
         "Use arena ask_user only for a genuinely blocking requirement or a required permission. "
         "A requirement answer creates a shared specification revision; finish only against "
         "the current revision. Tools execute inside your assigned OS sandbox. "
-        "Use the current working directory as the project root. For local services, use "
-        "the assigned PORT or ARENA_PORTS environment variables."
+        "Use the current working directory as the project root. " + local_services(task)
     )
     follow_up_block = ""
     if phase != "clarify" and follow_ups:
@@ -159,7 +205,7 @@ def effective_prompt(task: dict, phase: str, plan: dict | None = None,
     )
     if phase == "clarify" and readiness_reminder:
         phase_reminder += READINESS_REMINDER
-    return intro + follow_up_block + "\n\n" + json.dumps(specification, ensure_ascii=False, indent=2) + "\n\n" + MANDATORY + phase_reminder
+    return intro + follow_up_block + _plugin_block(task) + "\n\n" + json.dumps(specification, ensure_ascii=False, indent=2) + "\n\n" + MANDATORY + phase_reminder
 
 
 def _write_tests_prompt(task: dict, approved_review: dict | None) -> str:
@@ -199,10 +245,11 @@ def _write_tests_prompt(task: dict, approved_review: dict | None) -> str:
     )
     return (
         intro
+        + _plugin_block(task)
         + "\n\n"
         + json.dumps(test_specification, ensure_ascii=False, indent=2)
         + "\n\n"
-        + MANDATORY_TEST
+        + mandatory_test(task)
     )
 
 
@@ -234,7 +281,7 @@ def repair_tests_prompt(task: dict, approved_review: dict | None,
         + "\n\n"
         + json.dumps(test_specification, ensure_ascii=False, indent=2)
         + "\n\n"
-        + MANDATORY_TEST
+        + mandatory_test(task)
     )
 
 
@@ -285,5 +332,5 @@ def fix_tests_prompt(task: dict, approved_review: dict | None,
         + "\n\n"
         + json.dumps(test_specification, ensure_ascii=False, indent=2)
         + "\n\n"
-        + MANDATORY_TEST
+        + mandatory_test(task)
     )

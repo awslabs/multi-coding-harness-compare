@@ -2,8 +2,8 @@
 
 Any AI coding assistant — Claude Code, Codex, Kiro, Cursor, Copilot, Gemini CLI, or any
 other — can set up and deploy this repository. The harnesses **compared** inside the running
-application are always Claude Code, Codex, and Kiro; the assistant that deploys the app
-need not be one of them.
+application are Claude Code, Codex, Kiro and GitHub Copilot CLI, up to three slots at a time;
+the assistant that deploys the app need not be one of them.
 
 ## Using another assistant
 
@@ -18,7 +18,7 @@ literally. Every stage prints one JSON line, and the exit code says what to do n
 
 | Exit | Meaning | Do this |
 |---|---|---|
-| 0 | done | report the summary and any preflight `warnings`; with `--start`, give the whole `url` to the human as is — do not open it, never copy its token anywhere else (the line's `handoff`) |
+| 0 | done | report the summary and any preflight `warnings`; with `--start`, give the whole `url` to the human as is — do not open it, never copy its token anywhere else (the line's `handoff`) — and relay its `copilot` line (whether GitHub Copilot has its Amazon Bedrock API key) |
 | 2 | usage error: an unknown option, or a `--set` the inputs stage refused (unknown key, multi-line value, or an invalid value for a typed key such as a name with invalid characters) — see `error` in the JSON | correct your command from the `next`/`detail` text; re-run |
 | 10 | uv missing | re-run with `--install-uv` |
 | 11 | not macOS | stop and tell the human (see the runbook, Windows) |
@@ -29,7 +29,7 @@ literally. Every stage prints one JSON line, and the exit code says what to do n
 | 21 | preflight: assistant-fixable | apply each `fix` in `failed_checks`, re-run |
 | 22 / 30 / 31 / 32 / 33 | inputs (no report) or setup / deploy / probe / doctor / start failed | read `detail`, the named report under `.bootstrap/` and the log; fix, re-run |
 | 40 | human action needed — includes a `configuration-loads` failure when a typed key (e.g., `AGENTCORE_RUNTIME_NAME_PREFIX`) already in `deploy.properties` has an invalid value | relay the `fix` of each `failed_checks` entry whose `gate` is `human` verbatim, including the suggested corrected value; apply those whose `gate` is `assistant`; wait for the human; re-run |
-| 41 | AgentCore runtimes not deployed, or the cached ones no longer match the configuration (`agentcore-drift`, including a changed `*_HARNESS_VERSION`) | have the human confirm `deploy.properties` (runbook Step 3), then ask them to authorize creating or refreshing an IAM role, S3 objects and three runtimes; preferred: the human runs `! ./bootstrap.sh --deploy --start` in your prompt, or `./bootstrap.sh --deploy --start` in Terminal.app; only otherwise re-run with `--deploy` yourself |
+| 41 | AgentCore runtimes not deployed, or the cached ones no longer match the configuration (`agentcore-drift`, including a changed `*_HARNESS_VERSION`) | have the human confirm `deploy.properties` (runbook Step 3), then ask them to authorize creating or refreshing an IAM role, S3 objects and four runtimes (one per harness); preferred: the human runs `! ./bootstrap.sh --deploy --start` in your prompt, or `./bootstrap.sh --deploy --start` in Terminal.app; only otherwise re-run with `--deploy` yourself |
 | 42 | this shell is sandboxed | give the human the printed `start` command to run in Terminal.app |
 
 Rules:
@@ -41,6 +41,12 @@ Rules:
   default, `false`, rather than a placeholder). Recommend `true`, tell the human what `true` and
   `false` each do (`docs/launch-runbook.md`, Inputs), and record their choice with
   `--set AUTO_APPROVE=true` or `--set AUTO_APPROVE=false`. Never choose it for them.
+- **Tell the human to keep an Amazon Bedrock API key ready for GitHub Copilot** with those answers
+  (`docs/launch-runbook.md`, GitHub Copilot's Amazon Bedrock API key). It is not a
+  `deploy.properties` value and never goes into any file: `start`, run by the human in Terminal.app
+  (`./bootstrap.sh --start` or `--deploy --start`), asks for it with hidden input, or takes
+  `COPILOT_PROVIDER_API_KEY` from that shell; Enter skips GitHub Copilot. **Never ask the human to
+  paste the key into the conversation**, never pass it as an argument, and never write it anywhere.
 - **`deploy.properties` is the only source for environment-specific values.** Two equivalent ways to set one:
   - Edit the file directly: fill a key's line (or uncomment and fill a commented line) in `deploy.properties`.
   - Run `./bootstrap.sh --set KEY=VALUE` (repeatable, one flag per key): validates the value first and refuses unknown keys, multi-line values, and invalid values for typed keys with exit 2, writing nothing; accepts it and writes it into `deploy.properties` otherwise.
@@ -71,7 +77,7 @@ These keys are validated on `--set` (exit 2) and when the configuration is loade
 
 | Key | Required pattern | Max length | Valid example | Common mistake |
 |---|---|---|---|---|
-| `AGENTCORE_RUNTIME_NAME_PREFIX` | `[A-Za-z][A-Za-z0-9_]*` — start with a letter; letters, digits, underscores only | 41 (so `<prefix>_claude` fits in 48) | `testoct21_mchc` | `testoct21-mchc` (hyphen not allowed) |
+| `AGENTCORE_RUNTIME_NAME_PREFIX` | `[A-Za-z][A-Za-z0-9_]*` — start with a letter; letters, digits, underscores only | 40 (so `<prefix>_copilot` fits in 48) | `testoct21_mchc` | `testoct21-mchc` (hyphen not allowed) |
 | `AGENTCORE_EXECUTION_ROLE_NAME` | `[\w+=,.@-]{1,64}` — letters, digits, `+=,.@-` | 64 | `MyDeploymentRole` | — |
 | `AGENTCORE_INLINE_POLICY_NAME` | `[\w+=,.@-]{1,128}` — letters, digits, `+=,.@-` | 128 | `MyDeploymentPolicy` | — |
 | `USER_NAMESPACE` | `[a-z0-9][a-z0-9-]*` — lowercase letters, digits, hyphens; start with letter or digit | — | `alice` | uppercase letters or underscores |

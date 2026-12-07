@@ -11,6 +11,29 @@ from contextlib import suppress
 from .isolation import execution_runtime
 from .store import HARNESS_NAMES
 
+# The Bedrock inference profiles Claude Code and Codex can invoke, by the provider in their IDs.
+BEDROCK_PROVIDERS = {"claude": ".anthropic.", "codex": ".openai."}
+# Harnesses that reach Bedrock on every runtime; the others do only from AgentCore.
+BEDROCK_EVERYWHERE = {"copilot"}
+
+
+def bedrock_choices(harness, profiles, models):
+    """The Bedrock models *harness* can invoke, as (id, name, description) in list order.
+
+    Claude Code and Codex take their provider's inference profiles. GitHub Copilot takes
+    every inference profile and on-demand model that Bedrock serves through an API Copilot
+    speaks, whatever its provider (adapters.copilot.bedrock_api).
+    """
+    if harness == "copilot":
+        from .adapters.copilot import API_NAMES, bedrock_api
+        found = [(pid, name, "Bedrock inference profile") for pid, name in sorted(profiles.items())]
+        found += [(mid, name, "Bedrock model") for mid, name in sorted(models.items())]
+        return [(mid, name, f"{kind} · {API_NAMES[api]}") for mid, name, kind in found
+                if (api := bedrock_api(mid))]
+    provider = BEDROCK_PROVIDERS.get(harness)
+    return [(pid, name, "Bedrock inference profile") for pid, name in sorted(profiles.items())
+            if provider and provider in pid]
+
 
 class ModelCatalogue:
     """Bounded metadata discovery, cached separately from development runs."""
@@ -18,8 +41,7 @@ class ModelCatalogue:
     def __init__(self, config, store):
         self.config, self.store = config, store
         # Separate ownership prevents worker recovery from killing an API probe.
-        self.probe_config = config.model_copy(update={
-            "data_dir": str(config.root / "model-discovery"), "native_port_start": 60000})
+        self.probe_config = config.model_copy(update={"data_dir": str(config.root / "model-discovery")})
         self.probe_config.root.mkdir(parents=True, exist_ok=True)
         self.runtime = execution_runtime(self.probe_config)
         self.lock = asyncio.Lock()
@@ -55,12 +77,20 @@ class ModelCatalogue:
         await self.runtime.cleanup_owned()
         harnesses = {}
         # Only AgentCore pins the account the harnesses invoke from (the execution role,
-        # reached through the agentcore profile); native uses host setups.
+        # reached through the agentcore profile); native uses host setups, except for a
+        # harness that always invokes Bedrock (BEDROCK_EVERYWHERE).
         try:
             profiles = (await asyncio.to_thread(self.bedrock_profiles)
-                        if self.config.runtime == "agentcore" else {})
+                        if self.config.runtime == "agentcore"
+                        or BEDROCK_EVERYWHERE.intersection(HARNESS_NAMES) else {})
         except Exception:
             profiles = {}
+        # GitHub Copilot can also invoke a model that has no inference profile by its own ID.
+        try:
+            models = (await asyncio.to_thread(self.bedrock_models)
+                      if BEDROCK_EVERYWHERE.intersection(HARNESS_NAMES) else {})
+        except Exception:
+            models = {}
         # Probe one CLI at a time to keep memory use low.
         for harness in HARNESS_NAMES:
             previous = cached["harnesses"].get(harness, {})
@@ -85,13 +115,13 @@ class ModelCatalogue:
                     f"Model discovery unavailable ({type(exc).__name__}). "
                     "Check this harness's installation and configured provider setup, then refresh."))
             # Each CLI offers a short curated list; append every other active Bedrock
-            # inference profile from its provider, since both invoke by profile ID.
-            provider = {"claude": ".anthropic.", "codex": ".openai."}.get(harness)
+            # model it can invoke, since each invokes by profile or model ID.
+            choices = bedrock_choices(harness, profiles, models) if (
+                self.config.runtime == "agentcore" or harness in BEDROCK_EVERYWHERE) else []
             listed = {m["id"] for m in entry["models"]}
             entry["models"] = entry["models"] + [
-                {"id": pid, "name": name, "description": "Bedrock inference profile"}
-                for pid, name in sorted(profiles.items())
-                if provider and provider in pid and pid not in listed]
+                {"id": mid, "name": name, "description": description}
+                for mid, name, description in choices if mid not in listed]
             harnesses[harness] = entry
         return self.store.put("system", {
             **cached, "checked_at": time.time(), "harnesses": harnesses})
@@ -103,6 +133,17 @@ class ModelCatalogue:
         return {s["inferenceProfileId"]: s["inferenceProfileName"]
                 for page in client.get_paginator("list_inference_profiles").paginate()
                 for s in page["inferenceProfileSummaries"] if s["status"] == "ACTIVE"}
+
+    def bedrock_models(self):
+        """Names of the region's text models invoked on demand by their own ID, by model ID."""
+        import boto3
+        client = boto3.Session(profile_name=self.config.agentcore.profile,
+                               region_name=self.config.agentcore.region).client("bedrock")
+        return {m["modelId"]: m.get("modelName", m["modelId"])
+                for m in client.list_foundation_models().get("modelSummaries", [])
+                if "ON_DEMAND" in m.get("inferenceTypesSupported", [])
+                and "TEXT" in m.get("inputModalities", []) and "TEXT" in m.get("outputModalities", [])
+                and m.get("modelLifecycle", {}).get("status", "ACTIVE") in ("ACTIVE", "LEGACY")}
 
     async def probe(self, harness):
         root = self.probe_config.root / harness

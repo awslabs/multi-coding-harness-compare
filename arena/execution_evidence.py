@@ -6,6 +6,11 @@ import re
 from pathlib import Path
 
 
+def _text(value) -> str:
+    """A harness's command or output as text. Codex reports null output for a silent command."""
+    return "" if value is None else value if isinstance(value, str) else str(value)
+
+
 def native_execution_evidence(store, run: dict) -> dict:
     from .isolation import is_virtual_environment
     workspace = store.path.parent / "comparisons" / run["comparison_id"] / "runs" / run["id"] / "workspace"
@@ -22,33 +27,33 @@ def native_execution_evidence(store, run: dict) -> dict:
         data = json.loads(row["data"])
         command, output, exit_code, failed = "", "", None, None
         if data.get("message_type") == "AssistantMessage":
-            for block in data.get("content", []):
+            for block in data.get("content") or []:
                 if block.get("name") == "Bash":
-                    pending[block["id"]] = block.get("input", {}).get("command", "")
+                    pending[block["id"]] = _text((block.get("input") or {}).get("command"))
         elif data.get("message_type") == "UserMessage":
-            for block in data.get("content", []):
+            for block in data.get("content") or []:
                 if block.get("tool_use_id") in pending:
                     command = pending.pop(block["tool_use_id"])
                     native = data.get("tool_use_result") or {}
-                    output = (native.get("stdout", "") + "\n" + native.get("stderr", "")
+                    output = (_text(native.get("stdout")) + "\n" + _text(native.get("stderr"))
                               if isinstance(native, dict) and "stdout" in native
-                              else str(block.get("content", "")))
+                              else _text(block.get("content")))
                     failed = block.get("is_error")
         elif data.get("method") == "item/completed":
-            item = data.get("params", {}).get("item", {})
+            item = (data.get("params") or {}).get("item") or {}
             if item.get("type") == "commandExecution":
-                command, output = item.get("command", ""), item.get("aggregatedOutput", "")
+                command, output = _text(item.get("command")), _text(item.get("aggregatedOutput"))
                 exit_code = item.get("exitCode")
                 failed = exit_code != 0 if exit_code is not None else None
         elif data.get("method") == "session/update":
-            update = data.get("params", {}).get("update", {})
+            update = (data.get("params") or {}).get("update") or {}
             if (update.get("sessionUpdate") == "tool_call_update"
                     and update.get("kind") == "execute" and update.get("status") in ("completed", "failed")):
-                command = update.get("rawInput", {}).get("command", "")
-                for item in (update.get("rawOutput") or {}).get("items", []):
+                command = _text((update.get("rawInput") or {}).get("command"))
+                for item in (update.get("rawOutput") or {}).get("items") or []:
                     value = item.get("Json", {})
                     if isinstance(value, dict):
-                        output += value.get("stdout", "") + "\n" + value.get("stderr", "")
+                        output += _text(value.get("stdout")) + "\n" + _text(value.get("stderr"))
                         match = re.search(r"exit status: (\d+)", str(value.get("exit_status", "")))
                         if match:
                             exit_code = int(match[1])

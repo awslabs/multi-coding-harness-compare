@@ -5,7 +5,7 @@ from .store import HARNESS_NAMES
 
 MAX_SLOTS = 3
 TOO_MANY = "A comparison supports at most 3 slots."
-NAMES = {"claude": "Claude Code", "codex": "Codex", "kiro": "Kiro"}
+NAMES = {"claude": "Claude Code", "codex": "Codex", "kiro": "Kiro", "copilot": "GitHub Copilot"}
 
 
 def participants_of(comparison: dict, runs: list[dict]) -> list[dict]:

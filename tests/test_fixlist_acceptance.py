@@ -107,6 +107,19 @@ def _failed_evidence(check_id: str = "c1", scored: bool = True) -> dict:
     }
 
 
+def _changing_failures(check_id="c1"):
+    """Failed evidence that fails differently each round, so the stage uses every round."""
+    reasons = iter(["missing greeting", "wrong punctuation", "wrong casing", "extra newline",
+                    "wrong name", "no exit code", "late output"])
+
+    async def verify(*args, **kwargs):
+        evidence = _failed_evidence(check_id)
+        evidence["checks"][0]["log"] = f"1 failed\nAssertionError: {next(reasons)}"
+        return evidence
+    return verify
+
+
+
 class _Base(unittest.IsolatedAsyncioTestCase):
     """Set up a Worker with helpers for each test."""
 
@@ -1187,7 +1200,7 @@ class TestW9StopReasonMessages(_Base):
 
         with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
              patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
+                   side_effect=_changing_failures()):
             plan, stop_reason, _ = await self.w.run_test_stage(
                 self.run_id, self.task_spec, self.baseline, self.version_dir)
 
@@ -1412,7 +1425,7 @@ class TestSection916StopReasonTable(_Base):
 
         with patch("arena.worker.build_plan", return_value=(self.fake_plan, [])), \
              patch("arena.worker.CandidateTestRunner.run",
-                   side_effect=AsyncMock(return_value=_failed_evidence())):
+                   side_effect=_changing_failures()):
             plan, stop_reason, _ = await self.w.run_test_stage(
                 self.run_id, self.task_spec, self.baseline, self.version_dir)
 

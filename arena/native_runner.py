@@ -7,6 +7,7 @@ import traceback
 
 from .adapters.claude import ClaudeAdapter
 from .adapters.codex import CodexAdapter
+from .adapters.copilot import CopilotAdapter
 from .adapters.kiro import KiroAdapter
 from .adapters.common import emit
 from .bridge import ROOT
@@ -14,7 +15,8 @@ from .bridge import ROOT
 
 async def run():
     turn = json.loads((ROOT / "turn.json").read_text())
-    adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter, "kiro": KiroAdapter}[turn["harness"]](turn)
+    adapter = {"claude": ClaudeAdapter, "codex": CodexAdapter, "kiro": KiroAdapter,
+               "copilot": CopilotAdapter}[turn["harness"]](turn)
     task = asyncio.create_task(adapter.run())
 
     async def stop():

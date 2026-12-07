@@ -100,6 +100,9 @@ class HarnessImageConfig(BaseModel):
     trusted_sources: list[str] = Field(
         default_factory=lambda: list(HARNESS_TRUSTED_SOURCE_DEFAULTS))
     kiro_download_url: str | None = None
+    # URL template ({version}) for the GitHub Copilot CLI linux-arm64 package; None uses the
+    # npm registry tarball and its published integrity.
+    copilot_download_url: str | None = None
     # When true, agentcore-deploy bakes a non-secret snapshot of this workstation's
     # harness configuration into the bundle as fallback defaults for in-VM bootstrap.
     workstation_config: bool = False
@@ -107,8 +110,9 @@ class HarnessImageConfig(BaseModel):
 
 class HarnessConfig(BaseModel):
     model: str | None = None
-    # Native reasoning effort; None keeps the CLI's per-model default. All three CLIs
-    # (Claude Code --effort, Codex turn/start effort, kiro-cli acp --effort) accept EFFORTS.
+    # Native reasoning effort; None keeps the CLI's per-model default. Every CLI accepts
+    # EFFORTS (Claude Code --effort, Codex turn/start effort, kiro-cli acp --effort,
+    # GitHub Copilot's reasoning_effort session option).
     effort: Literal[EFFORTS] | None = None
     # Dedicated template HOME. Never point this at your entire personal HOME.
     home_template: str | None = None
@@ -119,6 +123,9 @@ class HarnessConfig(BaseModel):
     model_regions: dict[str, str] = Field(default_factory=dict)
     mcp_servers: dict = Field(default_factory=dict)
     agent: str | None = None
+    # Session mode, for a harness that has one: GitHub Copilot runs in autopilot (the
+    # default) or agent mode; COPILOT_MODE in deploy.properties. Others ignore it.
+    mode: str | None = None
     # Who answers the harness's own permission prompts; set by AUTO_APPROVE in
     # deploy.properties. False sends them to the user as approval cards.
     auto_approve: bool = False
@@ -139,7 +146,8 @@ class HarnessConfig(BaseModel):
     mcp_config: str | None = None
     # S3 prefix synced read-only into each run's HOME config dir.
     config_s3_uri: str | None = None
-    # Provider string for Codex (maps to MCHC_CODEX_PROVIDER); other harnesses ignore it.
+    # The harness's model provider: for Codex the provider name (maps to MCHC_CODEX_PROVIDER),
+    # for GitHub Copilot the provider endpoint URL (COPILOT_PROVIDER_BASE_URL). Others ignore it.
     provider: str | None = None
 
     @model_validator(mode="after")
@@ -174,12 +182,19 @@ class Config(BaseModel):
     setup_seconds: int = 180
     check_seconds: int = 180
     max_turns: int = 80
-    # Maximum number of app-driven follow-up turns after the initial write turn.
-    test_fix_rounds: int = Field(default=2, ge=0)
+    # Maximum number of app-driven follow-up turns after the initial write turn, at most 5: what
+    # repair loops achieve comes in the first two to four rounds (arXiv 2604.10508, 2607.05197).
+    # The test stage stops sooner when another turn cannot change the result (worker.run_test_stage).
+    test_fix_rounds: int = Field(default=5, ge=0, le=5)
     memory: str = "2g"
     pids: int = 256
     max_parallel_comparisons: int = 10
-    native_port_start: int = 20000
+    # Loopback ports sandboxed servers may use (arena/loopback.py): any free one in a check,
+    # eight of its own in a native coding turn. Replaces native_port_start, now ignored.
+    loopback_ports: str = Field(default="8000-9000", pattern=r"^\d{4,5}-\d{4,5}$")
+    # Maximum checks that may run simultaneously on this Mac. Each check gets its own port
+    # lane: (high-low+1)//check_parallelism ports. The validator requires at least 16 per lane.
+    check_parallelism: int = Field(default=5, ge=1, le=32)
     native_read_roots: list[str] = Field(default_factory=list)
     judge_model: str | None = None
     # Region defaults to None; see artifact_s3_region above for resolution logic.
@@ -188,6 +203,12 @@ class Config(BaseModel):
     judge_streaming: bool = True
     judge_seconds: int = Field(default=300, gt=0)
     judge_max_attempts: int = Field(default=3, ge=1, le=3)
+    # Retry configuration for every application-side Bedrock inference call.
+    # Boto-level retries are disabled on inference clients so this is the only
+    # retry layer; see arena/bedrock_retry.py.
+    bedrock_retry_attempts: int = Field(default=6, ge=1, le=12)
+    bedrock_retry_base_seconds: float = Field(default=4.0, gt=0, le=60)
+    bedrock_retry_max_seconds: float = Field(default=120.0, gt=0, le=600)
     planning_model: str | None = None
     planning_effort: Literal["low", "medium", "high", "xhigh", "max", "highest"] | None = None
     planning_max_tokens: int = Field(default=100000, ge=1024)
@@ -201,6 +222,8 @@ class Config(BaseModel):
         "claude": HarnessConfig(env=["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"]),
         "codex": HarnessConfig(env=["OPENAI_API_KEY"]),
         "kiro": HarnessConfig(),
+        # The Amazon Bedrock API key GitHub Copilot sends, entered when the services start.
+        "copilot": HarnessConfig(env=["COPILOT_PROVIDER_API_KEY"]),
     })
     # Image-build configuration for the standalone agentcore-deploy component.
     harness_image: HarnessImageConfig = Field(default_factory=HarnessImageConfig)
@@ -215,9 +238,42 @@ class Config(BaseModel):
     # Operator-configured default for the per-comparison configuration choice.
     # None → resolved by default_configuration_choice based on the runtime.
     harness_config_default_choice: str | None = None
+    # Default plugin sources applied to every new comparison; each line is a git plugin
+    # source in the forms accepted by parse_sources.  Set via PLUGINS in deploy.properties.
+    plugins: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def loopback_ports_are_a_usable_range(self):
+        low, high = (int(part) for part in self.loopback_ports.split("-"))
+        if not (1024 <= low and high <= 65535 and high - low >= 15):
+            raise ValueError(f"loopback_ports must be LOW-HIGH within 1024-65535 and span at least 16 "
+                             f"ports, not {self.loopback_ports!r}")
+        if (high - low + 1) // self.check_parallelism < 16:
+            raise ValueError(
+                f"loopback_ports {self.loopback_ports!r} spans only "
+                f"{(high - low + 1) // self.check_parallelism} ports per lane at "
+                f"check_parallelism={self.check_parallelism}; need at least 16 per lane "
+                f"(widen loopback_ports or reduce check_parallelism)")
+        return self
+
+    @model_validator(mode="after")
+    def every_harness(self):
+        """A harness config.toml does not name keeps its built-in defaults.
+
+        A config.toml written before a harness existed names only the harnesses of its
+        time; the harness it leaves out is still selectable, with its built-in settings.
+        """
+        stock = type(self).model_fields["harnesses"].default_factory()
+        for name, harness in stock.items():
+            self.harnesses.setdefault(name, harness)
+        return self
 
     @model_validator(mode="after")
     def validate_host_setup(self):
+        if self.bedrock_retry_base_seconds > self.bedrock_retry_max_seconds:
+            raise ValueError(
+                "bedrock_retry_base_seconds must be ≤ bedrock_retry_max_seconds"
+            )
         if self.planning_effort and "anthropic.claude" not in (self.effective_planning_model or ""):
             raise ValueError("planning_effort requires a Claude planning_model with adaptive thinking support")
         if self.artifact_s3_uri is not None:

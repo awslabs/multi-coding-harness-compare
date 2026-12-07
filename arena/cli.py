@@ -16,6 +16,87 @@ from .config import load_config, resolve_config
 from .agentcore_provision import runtime_name as _runtime_name
 
 
+# Shown at the terminal (getpass writes to /dev/tty, not to start's redirected output). It
+# usually comes at the end of a long bootstrap run, so it has to stand out from the log lines.
+COPILOT_KEY_PROMPT = """
+==============================================================================
+  ACTION NEEDED: GitHub Copilot's Amazon Bedrock API key
+==============================================================================
+  GitHub Copilot sends its model requests to Amazon Bedrock with an Amazon
+  Bedrock API key. Only the worker holds it, in memory; it is never saved.
+
+  Paste the key and press Enter. Input is hidden: nothing appears as you paste.
+  Press Enter alone to start without GitHub Copilot.
+
+Amazon Bedrock API key (hidden): """
+RESTART_FOR_KEY = ("run `.venv/bin/multi-coding-harness-compare stop`, then "
+                   "`.venv/bin/multi-coding-harness-compare start` in Terminal.app, which asks for the key.")
+
+
+def copilot_key_name(config) -> str | None:
+    """The variable GitHub Copilot's key reaches the worker in, unless Copilot is set not to receive one."""
+    from .host_setup import ENV_SECRETS
+    names = [name for name in ENV_SECRETS["copilot"] if name in config.harnesses["copilot"].env]
+    return names[0] if names else None
+
+
+def copilot_api_key(config) -> tuple[dict, str | None]:
+    """The Amazon Bedrock API key GitHub Copilot sends, for the worker's environment only.
+
+    Taken from this shell's COPILOT_PROVIDER_API_KEY, else asked for at a terminal with
+    hidden input. It is never written to deploy.properties, config.toml, a log or any
+    other file. Returns ({name: key} to add to the worker's environment, or {}) and a
+    one-line note for the person starting the services.
+    """
+    name = copilot_key_name(config)
+    if not name:
+        return {}, None
+    if os.environ.get(name):
+        return {}, f"GitHub Copilot: using the Amazon Bedrock API key in {name} from this shell."
+    if sys.stdin.isatty():
+        import getpass
+        try:
+            key = getpass.getpass(COPILOT_KEY_PROMPT).strip()
+        except (EOFError, KeyboardInterrupt):
+            key = ""
+        if key and not any(c.isspace() for c in key):
+            return {name: key}, ("GitHub Copilot: Amazon Bedrock API key received; only the worker "
+                                 "holds it, in memory.")
+        if key:
+            return {}, ("GitHub Copilot: that does not look like an Amazon Bedrock API key (it has "
+                        "spaces), so none was kept; GitHub Copilot slots stop with an error until "
+                        "the services are started again with one.")
+        return {}, ("GitHub Copilot: no Amazon Bedrock API key entered; GitHub Copilot slots stop "
+                    "with an error until the services are started again with one.")
+    return {}, ("GitHub Copilot: no Amazon Bedrock API key (this shell has no " + name + " and no "
+                "terminal to ask in); GitHub Copilot slots stop with an error. To use them, "
+                + RESTART_FOR_KEY)
+
+
+def copilot_running_note(config) -> str | None:
+    """Why start asked nothing: the worker, which alone holds Copilot's key, was already running."""
+    if not copilot_key_name(config):
+        return None
+    has_key = _services(config).get("copilot_key")
+    if has_key is True:
+        state = "keeps the Amazon Bedrock API key it was started with"
+    elif has_key is False:
+        state = "has no Amazon Bedrock API key, so GitHub Copilot slots stop with an error"
+    else:
+        state = "has an Amazon Bedrock API key only if it was started with one"
+    return (f"GitHub Copilot: not asked for a key, because the worker was already running; it {state}. "
+            "To give it a key, " + RESTART_FOR_KEY)
+
+
+def _services(config) -> dict:
+    """What the last start recorded about the services it launched (services.json)."""
+    try:
+        recorded = json.loads((config.root / "services.json").read_text())
+    except (OSError, ValueError):
+        return {}
+    return recorded if isinstance(recorded, dict) else {}
+
+
 def start_background(config, open_browser=False):
     """Detach local services from the invoking terminal without installing an OS service."""
     from .auth import access_token
@@ -36,6 +117,13 @@ def start_background(config, open_browser=False):
             except BlockingIOError:
                 print("The worker already owns this data directory.")
         launched = {}
+        # Only a newly started worker runs harnesses, so only then is Copilot's key asked for.
+        if "worker" in needed:
+            copilot_env, copilot_note = copilot_api_key(config)
+        else:
+            copilot_env, copilot_note = {}, copilot_running_note(config)
+        if copilot_note:
+            print(copilot_note)
         for role in needed:
             log = config.root / ("api.log" if role == "serve" else "worker.log")
             with log.open("a") as output:
@@ -49,10 +137,19 @@ def start_background(config, open_browser=False):
                     extra_env["AWS_CONFIG_FILE"] = config.aws_config_file
                 if config.aws_shared_creds_file:
                     extra_env["AWS_SHARED_CREDENTIALS_FILE"] = config.aws_shared_creds_file
+                if role == "worker":
+                    # Process memory only: an environment is not written anywhere.
+                    extra_env.update(copilot_env)
+                env = {**os.environ, **extra_env}
+                if role != "worker":
+                    # Only the worker runs harnesses; the API never holds their credentials.
+                    from .host_setup import ENV_SECRETS
+                    for names in ENV_SECRETS.values():
+                        for name in names:
+                            env.pop(name, None)
                 launched[role] = subprocess.Popen([sys.executable, "-m", "mchc", role],
                     cwd=Path.cwd(), stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                    start_new_session=True, close_fds=True,
-                    env={**os.environ, **extra_env})
+                    start_new_session=True, close_fds=True, env=env)
         if launched:
             time.sleep(1)
         records = {}
@@ -62,7 +159,16 @@ def start_background(config, open_browser=False):
             records[role] = process.pid
             print(f"Started {role}, PID {process.pid}.")
         if records:
-            (config.root / "services.json").write_text(json.dumps({"started_at": time.time(), "pids": records}, indent=2))
+            # Whether the worker has Copilot's key, so a later start that finds it running can
+            # say so. Whether, never which: the key is not written.
+            previous = _services(config)
+            services = {"started_at": time.time(), "pids": records}
+            if "worker" in records:
+                name = copilot_key_name(config)
+                services["copilot_key"] = bool(copilot_env) or bool(name and os.environ.get(name))
+            elif "copilot_key" in previous:
+                services["copilot_key"] = previous["copilot_key"]
+            (config.root / "services.json").write_text(json.dumps(services, indent=2))
         url = f"http://{config.host}:{config.port}/#token={access_token(config.root)}"
         print(f"Open locally: {url}")
         if open_browser:
@@ -217,7 +323,7 @@ async def doctor():
               # Environment-literal fields: config.toml values that belong in deploy.properties.
               "environment_literals": environment_literal_fields(configuration),
               "harnesses": {}}
-    # One runtime check covers every harness (for AgentCore it reads all three runtimes).
+    # One runtime check covers every harness (for AgentCore it reads every harness's runtime).
     try:
         runtime, blocked = await execution_runtime(config).check(), None
     except Exception as exc:

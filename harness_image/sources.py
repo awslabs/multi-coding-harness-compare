@@ -13,8 +13,8 @@ Three strategies are supported per harness via H_HARNESS_SOURCE:
             matching linux-arm64 artefact from the trusted registry.
 
   latest    Resolve the latest published version from the trusted registry
-            (npm dist-tags for Codex, PyPI JSON for claude-agent-sdk, the
-            Kiro vendor manifest if available).  Requires --approve TOKEN
+            (npm dist-tags for Codex and GitHub Copilot, PyPI JSON for
+            claude-agent-sdk, the Kiro vendor manifest if available).  Requires --approve TOKEN
             at deploy time: `plan` prints the resolved plan and a token;
             `deploy` refuses unless the token matches the current plan.
 
@@ -64,7 +64,7 @@ _NUMERIC_VERSION = re.compile(r"^\d+\.\d+\.\d+$")
 
 class ResolvedVersion(NamedTuple):
     harness: str
-    version: str    # CLI version (Claude Code / Codex / Kiro)
+    version: str    # CLI version (Claude Code / Codex / Kiro / GitHub Copilot)
     uri: str        # exact download URI
     integrity: str  # sha256:HEX or sha512:HEX (npm dist.integrity)
     source: str     # "pinned" | "installed" | "latest"
@@ -129,6 +129,11 @@ def _detect_installed(harness: str, cli_path: str | None = None) -> str | None:
         pattern = re.compile(r"(\d+\.\d+\.\d+)")
     elif harness == "kiro":
         candidates = [cli_path or "kiro-cli", "kiro"]
+        version_flag = "--version"
+        pattern = re.compile(r"(\d+\.\d+\.\d+)")
+    elif harness == "copilot":
+        # Output: "GitHub Copilot CLI 1.0.114."
+        candidates = [cli_path or "copilot"]
         version_flag = "--version"
         pattern = re.compile(r"(\d+\.\d+\.\d+)")
     else:
@@ -269,19 +274,54 @@ def _resolve_kiro_latest(version: str | None, trusted_hosts: frozenset[str],
     return version, uri, integrity
 
 
+def _npm_sri(integrity: str) -> str:
+    """npm's "sha512-<base64>" as the "sha512:<base64>" verify_integrity reads."""
+    algo, _, digest = integrity.partition("-")
+    return f"{algo}:{digest}" if algo in ("sha256", "sha512") and digest else integrity
+
+
+def _resolve_copilot(version: str | None, trusted_hosts: frozenset[str],
+                     url_template: str | None) -> tuple[str, str, str]:
+    """Return (version, uri, integrity) for the GitHub Copilot CLI linux-arm64 package.
+
+    The version and its integrity come from the npm registry's published metadata
+    (dist.tarball, dist.integrity). A COPILOT_DOWNLOAD_URL template replaces the tarball
+    location; its bytes are then pinned trust-on-first-use, as Kiro's are.
+    """
+    package = f"{_v.COPILOT_NPM_REGISTRY}/{_v.COPILOT_NPM_PACKAGE}"
+    if not version:
+        version = _fetch_json(package, trusted_hosts)["dist-tags"]["latest"]
+    if url_template:
+        uri = url_template.format(version=version)
+        _assert_trusted(uri, trusted_hosts)
+        log.info("copilot TOFU: downloading %s to compute sha256 ...", uri)
+        with _trusted_opener(trusted_hosts).open(uri, timeout=300) as resp:  # noqa: S310 — validated above, redirect-checked
+            data = resp.read()
+        return version, uri, "sha256:" + hashlib.sha256(data).hexdigest()
+    dist = _fetch_json(f"{package}/{version}", trusted_hosts).get("dist", {})
+    uri = dist.get("tarball", "")
+    if not uri:
+        raise ValueError(f"{_v.COPILOT_NPM_PACKAGE}@{version} is not published on the npm registry; "
+                         "check COPILOT_HARNESS_VERSION")
+    _assert_trusted(uri, trusted_hosts)
+    return version, uri, _npm_sri(dist.get("integrity", ""))
+
+
 # ── plan construction ─────────────────────────────────────────────────────────
 
 def resolve(harness: str, source: str | None, explicit_version: str | None,
             trusted_hosts: frozenset[str] | None = None,
             url_template: str | None = None,
             cli_path: str | None = None,
-            cache_dir: Path | None = None) -> ResolvedVersion:
+            cache_dir: Path | None = None,
+            copilot_url_template: str | None = None) -> ResolvedVersion:
     """Resolve the version, download URI and installed package for one harness.
 
     explicit_version is the harness version from deploy.properties (for the pinned
     source, the example's default when unset; see versions.harness_version) and always
     wins. Without it, installed uses the CLI on this workstation and latest the newest
-    release. cache_dir holds the Claude Code -> claude-agent-sdk answers.
+    release. cache_dir holds the Claude Code -> claude-agent-sdk answers. url_template
+    is KIRO_DOWNLOAD_URL and copilot_url_template COPILOT_DOWNLOAD_URL.
     """
     source = (source or "pinned").lower()
     if source not in HARNESS_SOURCES:
@@ -318,6 +358,10 @@ def resolve(harness: str, source: str | None, explicit_version: str | None,
         uri = template.format(version=version, arch=_v.KIRO_CDN_ARCH)
         _assert_trusted(uri, trusted)
         return ResolvedVersion(harness, version, uri, "", source)
+    if harness == "copilot":
+        version, uri, integrity = _resolve_copilot(version, trusted, copilot_url_template)
+        return ResolvedVersion(harness, version, uri, integrity, source,
+                               f"{_v.COPILOT_NPM_PACKAGE}@{version}")
     raise ValueError(f"Unknown harness: {harness!r}")
 
 

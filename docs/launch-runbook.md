@@ -10,8 +10,10 @@ is treated exactly like a local workstation. Windows is not supported; see [Wind
 
 **Recommended: `RUNTIME = agentcore`.** Coding harnesses run in Bedrock AgentCore Firecracker
 microVMs, where Claude Code and Codex authenticate through the runtime's execution role — no
-credential is copied from the workstation and no API key is forwarded. Independent evaluation still
-runs locally in the macOS Seatbelt sandbox. `RUNTIME = native` runs everything locally.
+credential is copied from the workstation and no API key is forwarded. GitHub Copilot, on either
+runtime, uses an Amazon Bedrock API key that the human types at `start` (see
+[GitHub Copilot's Amazon Bedrock API key](#github-copilots-amazon-bedrock-api-key)). Independent
+evaluation still runs locally in the macOS Seatbelt sandbox. `RUNTIME = native` runs everything locally.
 
 ---
 
@@ -34,7 +36,7 @@ runs locally in the macOS Seatbelt sandbox. `RUNTIME = native` runs everything l
    ([Step 3](#step-3--the-human-reviews-deployproperties)). Show its path and values, and wait for
    the human's explicit confirmation that the file is in place, reviewed and accurate.
 8. **Never pass `--deploy` without the human's explicit authorization** in this conversation. It
-   creates an IAM role, S3 objects and three AgentCore runtimes. **Preferred:** the human runs the
+   creates an IAM role, S3 objects and four AgentCore runtimes. **Preferred:** the human runs the
    deploy themselves, so it runs under their own authority rather than your tool permissions (an
    assistant's permission guard may block a deploy even after the human authorizes it):
    - in an assistant that runs `!`-prefixed input as a shell command (for example Claude Code), the
@@ -47,6 +49,10 @@ runs locally in the macOS Seatbelt sandbox. `RUNTIME = native` runs everything l
     `human` — and wait for confirmation before re-running.
 11. **Report, do not repair, a failed test suite** (exit 13): do not change the code or the machine to
     make a test pass. Tests that cannot run in a sandboxed shell skip themselves.
+12. **Never ask for, accept or store GitHub Copilot's Amazon Bedrock API key.** Tell the human to keep
+    one ready; the human types it at `start`'s hidden prompt in Terminal.app (or exports
+    `COPILOT_PROVIDER_API_KEY` in that shell). It never goes into this conversation, `deploy.properties`,
+    `config.toml` or any other file.
 
 ## Inputs — capture these first
 
@@ -79,11 +85,39 @@ than a placeholder. Recommend `true`, and tell the human what each value does be
 Either way, clarification questions and the shared test review still reach the human. Record the
 answer with `--set AUTO_APPROVE=true` or `--set AUTO_APPROVE=false`; the README's
 [Permission prompts](../README.md#permission-prompts-auto_approve) section has the details.
+GitHub Copilot in autopilot mode (`COPILOT_MODE`, the default) approves its own tool use inside the
+run's sandbox, so `AUTO_APPROVE` applies to it only with `COPILOT_MODE = agent`.
+
+### GitHub Copilot's Amazon Bedrock API key
+
+**Tell the human, together with the questions above, to keep an Amazon Bedrock API key ready.**
+GitHub Copilot CLI reaches Amazon Bedrock through its own bring-your-own-key settings, which take
+an Amazon Bedrock API key rather than the AWS profile or the AgentCore execution role. It can use
+any Bedrock model served through the Anthropic Messages API (Claude) or an OpenAI-compatible API.
+
+- Create one in the Amazon Bedrock console (API keys) in the account and `AWS_REGION` the
+  deployment uses; its principal needs `bedrock:CallWithBearerToken` and invoke access to the
+  models Copilot slots use (for the OpenAI Responses API, also on the account's default project).
+- It is **not** a `deploy.properties` answer: the file refuses key-like names, and the key is never
+  written to it or to any other file. Do not ask for it in the conversation.
+- `start` asks for it: when the human runs `./bootstrap.sh --start` (or `--deploy --start`, or
+  `.venv/bin/multi-coding-harness-compare start`) in Terminal.app, a hidden-input prompt appears;
+  pressing Enter starts without GitHub Copilot. Alternatively the human sets it in that shell first
+  (`read -rs COPILOT_PROVIDER_API_KEY && export COPILOT_PROVIDER_API_KEY`), and `start` uses it.
+- Only the worker holds it, in memory. Native runs receive it in their environment; each AgentCore
+  turn receives it in the encrypted per-turn secrets object, deleted after the turn.
+- When `start` ran without a terminal and without the variable (for example from your own shell),
+  the `start` line's `copilot` field says GitHub Copilot has no key: relay it. To add the key later,
+  the human runs `.venv/bin/multi-coding-harness-compare stop` and then `./bootstrap.sh --start` in
+  Terminal.app.
 
 Optional keys keep sensible defaults; change them only when the human says so, or when a failed
 check's `fix` names the key (a busy `SERVICE_PORT`, `CODEX_HOME_TEMPLATE`): `JUDGE_MODEL` and
 `PLANNING_MODEL` (Bedrock inference profiles enabled in `AWS_REGION`), `CLAUDE_MODEL`,
-`CODEX_MODEL`, `KIRO_MODEL`, `SERVICE_PORT` (8765), `DATA_DIR` (`.arena`), `AWS_ACCOUNT_ID`
+`CODEX_MODEL`, `KIRO_MODEL`, `COPILOT_MODEL` (a Bedrock model or inference profile served through
+the Anthropic Messages API or an OpenAI-compatible API; default `us.anthropic.claude-sonnet-5-5`),
+`COPILOT_MODE` (`autopilot`, the default, or `agent`),
+`SERVICE_PORT` (8765), `DATA_DIR` (`.arena`), `AWS_ACCOUNT_ID`
 (enables drift checks), the `AGENTCORE_*` names (keep them identical on every workstation sharing
 an account), and `*_CLI_PATH` / `*_HOME_TEMPLATE`. `deploy.properties.example` documents every key,
 what it fills, and what changing it later requires.
@@ -98,7 +132,7 @@ confirmed value with `--set` and re-run.
 
 | Key | Required pattern | Max length | Valid example | Common mistake |
 |---|---|---|---|---|
-| `AGENTCORE_RUNTIME_NAME_PREFIX` | `[A-Za-z][A-Za-z0-9_]*` — start with a letter; letters, digits, underscores only | 41 (so `<prefix>_claude` fits within 48) | `testoct21_mchc` | `testoct21-mchc` (hyphen not allowed) |
+| `AGENTCORE_RUNTIME_NAME_PREFIX` | `[A-Za-z][A-Za-z0-9_]*` — start with a letter; letters, digits, underscores only | 40 (so `<prefix>_copilot` fits within 48) | `testoct21_mchc` | `testoct21-mchc` (hyphen not allowed) |
 | `AGENTCORE_EXECUTION_ROLE_NAME` | `[\w+=,.@-]{1,64}` — letters, digits, `+=,.@-` | 64 | `MyDeploymentRole` | — |
 | `AGENTCORE_INLINE_POLICY_NAME` | `[\w+=,.@-]{1,128}` — letters, digits, `+=,.@-` | 128 | `MyDeploymentPolicy` | — |
 | `USER_NAMESPACE` | `[a-z0-9][a-z0-9-]*` — lowercase letters, digits, hyphens; start with letter or digit | — | `alice` | uppercase letters or underscores |
@@ -150,7 +184,9 @@ Everything else is unattended.
 5. **Running `start` from Terminal.app** (exit 42) — only when the assistant's own shell is sandboxed:
    multi-coding-harness-compare creates a Seatbelt sandbox per evaluation, and macOS refuses a nested
    one. Every other step works from the sandboxed shell.
-6. **Approving the shared test review** in the web UI on the first comparison. Development stops at
+6. **Typing GitHub Copilot's Amazon Bedrock API key** at `start`'s hidden prompt in Terminal.app (or
+   exporting `COPILOT_PROVIDER_API_KEY` in that shell first). Enter skips GitHub Copilot.
+7. **Approving the shared test review** in the web UI on the first comparison. Development stops at
    `waiting_test_review` by design.
 
 ---
@@ -235,8 +271,13 @@ human asks you to and your tool permissions allow it.
 ./bootstrap.sh --start; echo "exit=$?"
 ```
 
-The `start` line carries `url` (`http://127.0.0.1:<SERVICE_PORT>/#token=…`) and `handoff`, the
-rule for it. **Give that whole URL to the human.** The fragment is an access token exchanged once for an HttpOnly session cookie; do not
+Before this step, remind the human to have GitHub Copilot's Amazon Bedrock API key ready: run in
+Terminal.app, `start` asks for it with hidden input (Enter skips GitHub Copilot). Run from your own
+shell, it cannot ask, and the services start without it.
+
+The `start` line carries `url` (`http://127.0.0.1:<SERVICE_PORT>/#token=…`), `copilot` (whether
+GitHub Copilot has its key, never the key) and `handoff`, the rule for them. **Give that whole URL
+to the human**, and relay the `copilot` line. The fragment is an access token exchanged once for an HttpOnly session cookie; do not
 open a browser yourself and do not copy the token anywhere else. Exit 42 instead means your shell is
 sandboxed: give the human the printed command for Terminal.app. Repeating `start` does not
 duplicate a listener or worker.
@@ -307,13 +348,14 @@ Reports from the last run are under `.bootstrap/` (`preflight.json`, `setup.json
 | `artifact-s3-uri`, `agentcore-transfer-s3-uri` | an S3 URI is not set | human / assistant |
 | `repository-roots` | a root does not exist | assistant |
 | `judge-model` (warning) | `JUDGE_MODEL` unset: scoring and test generation unavailable | human |
-| `claude-authentication`, `codex-authentication`, `kiro-authentication` | a harness has no usable login for the chosen runtime | human |
+| `claude-authentication`, `codex-authentication`, `kiro-authentication`, `copilot-authentication` | a harness has no usable login for the chosen runtime (`copilot-authentication` fails only when `COPILOT_ENV_PASSTHROUGH` drops `COPILOT_PROVIDER_API_KEY`; the key itself is typed at `start`) | human |
 | `codex-provider-config` | under `agentcore`, Codex's provider configuration is missing, does not select Amazon Bedrock, or has a `profile` key. The fix writes a dedicated `CODEX_HOME_TEMPLATE`; it never edits the workstation's own `~/.codex/config.toml` | assistant |
-| `codex-cli`, `kiro-cli` | under `native`, the CLI is not installed | human |
+| `codex-cli`, `kiro-cli`, `copilot-cli` | under `native`, the CLI is not installed; for GitHub Copilot the fix is `npm install -g @github/copilot@<COPILOT_HARNESS_VERSION>` from the npm registry | human |
 | `aws-identity`, `aws-account` | credentials invalid or expired, or the account differs from `AWS_ACCOUNT_ID` | human |
 | `s3-artifact`, `s3-transfer` | a bucket or prefix is unreachable (the transfer bucket must belong to this account) | human |
-| `bedrock-model-*` | a model is not an active inference profile in its region | human |
-| `agentcore-runtimes` | the `<prefix>_claude/_codex/_kiro` runtimes do not exist | deploy |
+| `bedrock-model-*` | a model is not an active inference profile in its region (`bedrock-model-copilot` checks `COPILOT_MODEL` on either runtime) | human |
+| `copilot-endpoint` | `COPILOT_MODEL` is served by Bedrock only through InvokeModel and Converse (Claude Sonnet 4.6 and earlier, Amazon Nova, Meta Llama, ...), which GitHub Copilot does not speak; a warning when `COPILOT_PROVIDER_BASE_URL` sends every Copilot model to one URL | human |
+| `agentcore-runtimes` | the `<prefix>_claude/_codex/_kiro/_copilot` runtimes do not exist (a deployment made before GitHub Copilot was added lacks `<prefix>_copilot`: authorize one `--deploy`) | deploy |
 | `agentcore-drift` | the cached runtime records in `DATA_DIR/agentcore-runtimes.json` are in another region, belong to another account (`AWS_ACCOUNT_ID`, or the one the profile reaches), or use another name prefix or transfer prefix | deploy |
 | `host-*`, `data-dir-local`, `disk-space`, `service-port` | host requirements; `host-nested-sandbox` (this shell refuses a nested Seatbelt sandbox or `/bin/ps`) is a warning that only affects `start` (exit 42) | human / assistant |
 | `inputs-error`, `harnesses-error`, `aws-error`, `host-error`, `agentcore-drift-error` | a check itself raised an error (a defect, not a configuration problem) | assistant: report it |
@@ -329,7 +371,10 @@ for `agentcore`, `bedrock-agentcore:ListAgentRuntimes` / `GetAgentRuntime` and t
 `python -m harness_image policy --kind deployer` to generate a policy scoped to that
 role ARN; the `iam:PassedToService bedrock-agentcore.amazonaws.com` condition is always
 applied) and `bedrock-agentcore:CreateAgentRuntime` / `UpdateAgentRuntime` /
-`DeleteAgentRuntime`. `--deploy` also needs network access to the Kiro download URL. See
+`DeleteAgentRuntime`. `--deploy` also needs network access to the Kiro download URL and to the npm
+registry (`registry.npmjs.org`, for Codex and GitHub Copilot). GitHub Copilot's Amazon Bedrock API
+key needs `bedrock:CallWithBearerToken` and invoke access to the models Copilot slots use for its own
+principal. See
 `docs/iam/` for machine-readable policy documents.
 
 ---
@@ -353,6 +398,7 @@ fresh `agentcore-runtimes.json` records automatically — no ARNs need to be cop
 | Claude Code | `$CLAUDE_CONFIG_DIR` or `~/.claude` | `settings.json`, `CLAUDE.md`, `skills/`, `agents/`, `commands/`, `rules/`, `output-styles/` (dirs); user-scope MCP from `~/.claude.json` | `.credentials.json` |
 | Codex | `$CODEX_HOME` or `~/.codex` | `config.toml`, `AGENTS.md`, `AGENTS.override.md` (when present), `prompts/`, `rules/`, `skills/`; user skills from `~/.agents/skills` | `auth.json` |
 | Kiro | `$KIRO_CONFIG_DIR` or `~/.kiro` | `settings/mcp.json`, `steering/`, `agents/`, `skills/`, `hooks/` (if present) | `data.sqlite3` (from platform data dir) |
+| GitHub Copilot | `$COPILOT_CONFIG_DIR`, `$COPILOT_HOME` or `~/.copilot` | `settings.json`, `copilot-instructions.md`, `mcp-config.json`, `instructions/`, `agents/`, `skills/`, `hooks/` (if present) | `config.json`, `providers.json`; its Amazon Bedrock API key is never on disk (typed at `start` on each workstation) |
 
 A withheld login travels only when named in that harness's `refresh_files` (`KIRO_AUTH =
 copy-host-login` does this for Kiro). An explicitly configured `*_HOME_TEMPLATE` is copied whole
@@ -380,7 +426,7 @@ each key, and preflight stops with exit 41 (`agentcore-drift`) while cached runt
 
 To remove all AWS resources created by `agentcore-deploy`, run `deploy/agentcore-cleanup.sh`
 (equivalently: `python -m harness_image cleanup`). It reads `deploy.properties` and deletes the
-three runtimes, their workload identities, CloudWatch log groups, S3 transfer objects, the IAM inline
+four runtimes, their workload identities, CloudWatch log groups, S3 transfer objects, the IAM inline
 policy, and the IAM role (when safe to do so). Local state files are also removed. See the
 **Removing a deployment** section in `README.md` for what is and is not deleted, and the full
 consent flow. Never pass `--approve` without the human's explicit authorization.

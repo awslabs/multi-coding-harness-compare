@@ -52,10 +52,22 @@ def rebuilt_by_checks(directory, name):
     """
     if name == ".verification-python":
         return True
-    if name == "wheels":
+    if name in ("wheels", "package-preparation"):
         return (directory / "home" / ".verification-python").is_dir()
-    return (name == "pip" and directory.name == "Caches" and directory.parent.name == "Library"
-            and (directory.parent.parent / ".verification-python").is_dir())
+    # What a project's install and its checks download into the check HOME (check_packages):
+    # package caches, a Python uv fetched, browsers and build headers from install scripts.
+    if name in (".cache", ".npm") and (directory / ".verification-python").is_dir():
+        return True
+    if (name == "uv" and directory.name == "share" and directory.parent.name == ".local"
+            and (directory.parent.parent / ".verification-python").is_dir()):
+        return True
+    # Environments the checks' own uv sync or npm ci built inside the copy they checked.
+    if name in (".venv", "node_modules"):
+        return any((parent / "home" / ".verification-python").is_dir()
+                   for parent in (directory, *directory.parents))
+    # macOS caches of the check HOME: pip's, and browsers such as Playwright's.
+    return (name == "Caches" and directory.name == "Library"
+            and (directory.parent / ".verification-python").is_dir())
 
 
 def identity(path):
@@ -224,7 +236,10 @@ class ArtifactStorage:
         return (bool(parts & {".aws", ".midway", ".ssh", ".toolbox", "credential-templates"})
                 or path.name in {"auth.json", ".credentials.json", "credentials",
                                  ".claude.json", ".env", ".env.local", ".npmrc", ".netrc"}
-                or ("home" in parts and path.name in {"settings.json", "config.toml"})
+                or ("home" in parts and path.name in {"settings.json", "config.toml", "providers.json",
+                                                      "mcp-config.json"})
+                # GitHub Copilot keeps signed-in accounts in its config.json.
+                or ("home" in parts and ".copilot" in parts and path.name == "config.json")
                 or any(path.name == PurePosixPath(p).name for h in self.config.harnesses.values()
                        for p in h.refresh_files))
 
@@ -327,7 +342,13 @@ class ArtifactStorage:
                         info = archive.gettarinfo(str(path), arcname=name)
                     elif path.is_symlink():
                         target = os.readlink(path)
-                        resolved = (path.parent / target).resolve()
+                        try:
+                            resolved = (path.parent / target).resolve()
+                        except (RuntimeError, OSError):
+                            # A link that loops names nothing to keep or restore. On this
+                            # case-insensitive disk, N/NAME -> ../n/name points to itself.
+                            entries.append({"name": name, "type": "ephemeral"})
+                            continue
                         if not resolved.is_relative_to(root.resolve()):
                             self._vault(id, path, name)
                             entries.append({"name": name, "type": "runtime", "mode": mode & 0o777})

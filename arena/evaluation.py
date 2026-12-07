@@ -6,10 +6,12 @@ import ast
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import shlex
 import shutil
+import subprocess
 import time
 from pathlib import Path
 from typing import Literal
@@ -21,12 +23,16 @@ from strands_evals import Case, Experiment
 from strands_evals.evaluators import Evaluator, OutputEvaluator
 from strands_evals.types import EvaluationData, EvaluationOutput
 
+from .check_packages import install_into_copy, package_failure, prepare_packages
 from .config import Config
+from .judge_input import (CACHES as JUDGE_CACHES, MINIMUM_VIEW as MINIMUM_JUDGE_VIEW, judge_view, overflow as judge_input_overflow,
+                          shrink as shrink_judge_view, size as judge_input_size)
 from .evaluation_paths import prepare_check_command, pytest_setup_error
-from .isolation import copy_tree, make_writable, manifest, tree_hash
+from .isolation import copy_tree, make_writable, manifest, remove_tree, tree_hash
+from .loopback import check_lane
 
 RUBRIC_VERSION = "implementation-rubric-1"
-EVALUATOR_VERSION = "10"
+EVALUATOR_VERSION = "11"
 GROUP_WEIGHTS = {"acceptance": .50, "regression": .25, "candidate": .10, "project": .15}
 # Transport-level stall guard for the planner, not a planning budget: see judge_model.
 PLANNING_STALL_SECONDS = 900
@@ -350,6 +356,7 @@ async def prepare_plan(task: dict, baseline: Path, config: Config) -> tuple[Plan
         return default_plan(task, baseline), {"source": "no planning model configured", "usage": None}
     from strands import Agent
     from strands.types.exceptions import MaxTokensReachedException
+    from .bedrock_retry import retry_strategy as _retry_strategy
     model = judge_model(config, max_tokens=config.planning_max_tokens)
     agent = Agent(model=model, callback_handler=None, tools=[], system_prompt="""
 You prepare an independent validation plan using only the frozen requirements and original baseline.
@@ -406,6 +413,14 @@ and python -m pip address this private environment. List any evaluator packages/
 python_requirements (PEP 508 package requirements, no URLs); standard pytest commands/imports
 are detected automatically. The evaluator installs and verifies these tools before checks.
 Keep candidate dependencies in project checks; evaluator tool setup is not a scored check.
+A uv project (uv.lock, or pyproject.toml when a check runs uv) and an npm project
+(package-lock.json, or package.json when a check runs npm) is installed once before checks with
+its own uv sync or npm ci, so checks may run uv run, uv sync, uvx, npm ci, npm test or npx
+offline from that install. Packages a project could not get that way are an evaluation gap.
+A server a check starts listens on 127.0.0.1 on a loopback port from 8000 to 9000 (config
+loopback_ports); ports already in use on this Mac are unreachable, and in Python and Node port 0
+gets a free port from that range. ARENA_PORTS lists free ones; PORT is set only for a check
+command that uses $PORT.
 pip installs offline into that private venv; test processes
 have no external network or provider credentials. Failure of evaluator setup is infrastructure.
 Do not require a failure README merely because the evaluator intentionally has no credentials.
@@ -440,7 +455,7 @@ proposal informally describes constructor mocks. Do not bypass SDK validation.
 Develop ONLY the approved behaviors, with no extra checks or omitted scenarios.
 Do not replace runtime behavior checks with source-only inspection. Keep technical
 fixture limitations consistent with the approved scope and record their limits.
-""" + CONSTRUCTOR_GUIDANCE)
+""" + CONSTRUCTOR_GUIDANCE, retry_strategy=_retry_strategy(config))
     response_model = ReviewedTestCode if approved_review else Plan
     prompt = json.dumps({
         "task": task["prompt"], "shared_answers": task.get("answers", []),
@@ -576,6 +591,81 @@ def resolve_logical_paths(text: str, mapping: dict[str, str]) -> str:
                   lambda match: mapping.get(match.group(), match.group()), text)
 
 
+def _copy_into(items, target: Path) -> None:
+    """Copy items into the directory target as they are: APFS clones where the volume allows."""
+    for flags in (["-c", "-pR"], ["-pR"]):
+        if subprocess.run(["/bin/cp", *flags, *map(str, items), str(target)], capture_output=True).returncode == 0:
+            return
+    for item in items:  # last resort; copy_tree leaves out node_modules and .venv
+        destination = target / item.name
+        if destination.is_dir() and not destination.is_symlink():
+            make_writable(destination)
+            remove_tree(destination)
+        elif destination.exists() or destination.is_symlink():
+            destination.unlink()
+        if item.is_dir() and not item.is_symlink():
+            copy_tree(item, destination)
+        else:
+            shutil.copy2(item, destination, follow_symlinks=False)
+
+
+def _apfs_clone(src: Path, dst: Path, leave_out=()) -> None:
+    """Copy src to dst exactly, node_modules and links included, except the paths in leave_out.
+
+    Only the folders on the way to a left-out path are walked; everything else is copied whole.
+    """
+    src = src.resolve()
+    leave_out = {Path(path).resolve() for path in leave_out}
+
+    def clone(source: Path, target: Path):
+        inside = [path for path in leave_out if path != source and path.is_relative_to(source)]
+        target.mkdir(parents=True, exist_ok=True)
+        whole, walk = [], []
+        for item in sorted(source.iterdir()):
+            if item in leave_out:
+                continue
+            nested = item.is_dir() and not item.is_symlink() and any(path.is_relative_to(item) for path in inside)
+            (walk if nested else whole).append(item)
+        if whole:
+            _copy_into(whole, target)
+        for item in walk:
+            clone(item, target / item.name)
+        shutil.copystat(source, target)
+
+    clone(src, dst)
+    make_writable(dst)
+
+
+class _Copies:
+    """A round's copies of the prepared checkout. A check takes a free copy; a new one, whose uv
+    environments take a while to make, is made only when none is free, and one at a time."""
+
+    def __init__(self, limit):
+        self.limit, self.made, self.free, self.making = limit, 0, [], False
+        self.changed = asyncio.Condition()
+
+    async def take(self):
+        """(copy number, whether it is new and still to be made)."""
+        async with self.changed:
+            while True:
+                if self.free:
+                    return self.free.pop(0), False
+                if self.made < self.limit and not self.making:
+                    self.making, self.made = True, self.made + 1
+                    return self.made - 1, True
+                await self.changed.wait()
+
+    async def made_one(self):
+        async with self.changed:
+            self.making = False
+            self.changed.notify_all()
+
+    async def give(self, number):
+        async with self.changed:
+            self.free.append(number)
+            self.changed.notify_all()
+
+
 class CandidateTestRunner:
     """Real OS-sandboxed execution on disposable immutable-snapshot copies."""
     def __init__(self, config: Config):
@@ -593,19 +683,11 @@ class CandidateTestRunner:
         evidence_dir.mkdir(parents=True, exist_ok=True)
         context = verification_context or {"executions": [], "scope": "No native execution evidence supplied."}
         (evidence_dir / "verification-context.json").write_text(json.dumps(context))
-        execution = evidence_dir / "checkout"
-        await asyncio.to_thread(copy_tree, snapshot, execution)
-        make_writable(execution)
+        # Template checkout: read-only after setup; each check gets its own APFS-cloned copy.
+        template_execution = evidence_dir / "checkout"
+        await asyncio.to_thread(copy_tree, snapshot, template_execution)
+        make_writable(template_execution)
         original_files = manifest(snapshot)
-
-        def modified_inputs():
-            changed = []
-            for name, expected in original_files.items():
-                path = execution / name
-                if (path.is_symlink() or not path.resolve().is_relative_to(execution.resolve())
-                    or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
-                    changed.append(name)
-            return changed
         acceptance = evidence_dir / "acceptance"
         acceptance.mkdir(exist_ok=True)
         regression = evidence_dir / "regression"
@@ -614,18 +696,19 @@ class CandidateTestRunner:
         reports.mkdir(exist_ok=True)
         # Independent verification always runs in the local macOS sandbox, including when coding
         # happens remotely on AgentCore.
-        path_mapping = {"/workspace": str(execution.resolve()), "/acceptance": str(acceptance.resolve()),
-                        "/regression": str(regression.resolve()), "/reports": str(reports.resolve())}
+        # Template path_mapping used for the setup probe, result environment, and logical recording.
+        template_mapping = {"/workspace": str(template_execution.resolve()),
+                            "/acceptance": str(acceptance.resolve()),
+                            "/regression": str(regression.resolve()),
+                            "/reports": str(reports.resolve())}
 
-        def resolve_paths(text):
-            # Frozen plans use portable logical roots. Materialize only a copy
-            # and record the mapping/hashes; never rewrite the frozen plan.
-            return resolve_logical_paths(text, path_mapping)
+        def resolve_template(text):
+            return resolve_logical_paths(text, template_mapping)
 
         for name, text in plan.acceptance_files.items():
             path = acceptance / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(resolve_paths(text))
+            path.write_text(resolve_template(text))
         if baseline_snapshot:
             for file in baseline_snapshot.rglob("*"):
                 relative = file.relative_to(baseline_snapshot)
@@ -634,15 +717,20 @@ class CandidateTestRunner:
                     target = regression / relative
                     target.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copy2(file, target)
-        from .native_sandbox import Native
+        from .native_sandbox import Native, discard_private_tmp
         native_runtime, runtime_info = Native(self.config), {}
+        setup_failed, setup_error_msg = False, ""
         try:
             runtime_info = await native_runtime.check()
             from .check_python import prepare_check_python, plan_python_dependencies
             dependencies = plan_python_dependencies(plan.checks, plan.acceptance_files, plan.python_requirements)
             runtime_info["python_preparation"] = await prepare_check_python(
                 evidence_dir, snapshot, self.config.setup_seconds, dependencies=dependencies)
-            code, error = 0, ""
+            # Each uv or npm project installed once, online and sandboxed, then into the checkout
+            # offline, so its checks find its packages as on a workstation that installed it.
+            runtime_info["package_preparation"] = await prepare_packages(
+                native_runtime, evidence_dir, snapshot, [c.command for c in plan.checks],
+                self.config.setup_seconds, cancellation, checkout=template_execution)
             preparation = runtime_info["python_preparation"]
             tools = dependencies["tools"]
             bootstrap = ""
@@ -666,19 +754,27 @@ class CandidateTestRunner:
                     "    assert sys.prefix != sys.base_prefix\n")
                 bootstrap += (" && python -m pytest -q " + shlex.quote(str(smoke / "test_runtime.py"))
                               + " --junitxml=" + shlex.quote(str(reports / "_runtime/probe.xml")))
-            setup_code, setup_out, setup_err = await native_runtime.execute_check(
-                "arena-prepare-" + hashlib.sha256(str(evidence_dir).encode()).hexdigest()[:20],
-                execution, acceptance, regression, bootstrap, cancellation)
+            # It needs no ports to itself, so it waits only for a free lane, never for the Mac.
+            async with check_lane(self.config, cancellation, exclusive=self.config.check_parallelism == 1) as lane:
+                setup_code, setup_out, setup_err = await native_runtime.execute_check(
+                    "arena-prepare-" + hashlib.sha256(str(evidence_dir).encode()).hexdigest()[:20],
+                    template_execution, acceptance, regression, bootstrap, cancellation, lane=lane)
             preparation["tool_preflight"] = {"exit_code": setup_code, "log": setup_out + setup_err}
             if setup_code:
-                code, error = 1, "Evaluator tool preparation failed: " + setup_out + setup_err
+                setup_failed = True
+                setup_error_msg = "Evaluator tool preparation failed: " + setup_out + setup_err
         except Exception as exc:
-            code, error = 1, str(exc)
+            setup_failed = True
+            setup_error_msg = str(exc)
         result = {"snapshot_sha256": tree_hash(snapshot), "environment": {
             "backend": self.config.runtime, "evaluator_version": EVALUATOR_VERSION, **runtime_info,
-            "network": "private loopback ports only; external network denied",
+            "network": (f"loopback ports {self.config.loopback_ports} except those already in use on this Mac; "
+                        f"up to {self.config.check_parallelism} checks at once, each with its own block of them, "
+                        "and a check that fails beside others runs again alone with the whole range; "
+                        "external network denied"),
+            "check_parallelism": self.config.check_parallelism,
             "credentials": "none", "acceptance_mount": "read-only", "memory": self.config.memory,
-            "logical_path_mapping": path_mapping,
+            "logical_path_mapping": template_mapping,
             "materialized_acceptance_sha256": tree_hash(acceptance),
             "frozen_acceptance_sha256": hashlib.sha256(json.dumps(plan.acceptance_files, sort_keys=True).encode()).hexdigest(),
             "dependency_files": [str(p.relative_to(snapshot)) for p in snapshot.rglob("*")
@@ -689,102 +785,228 @@ class CandidateTestRunner:
         prior = {c["id"]: c for c in (baseline_results or {}).get("checks", [])}
         prior_environment = (baseline_results or {}).get("environment", {})
         if prior_environment and prior_environment.get("runtime_id") != runtime_info.get("runtime_id"):
-            code, error = 1, "Native runtime changed since baseline validation; establish a matching baseline first."
-        name = "arena-check-" + hashlib.sha256(str(evidence_dir).encode()).hexdigest()[:20]
-        for check in plan.checks:
+            setup_failed = True
+            setup_error_msg = "Native runtime changed since baseline validation; establish a matching baseline first."
+        base_name = "arena-check-" + hashlib.sha256(str(evidence_dir).encode()).hexdigest()[:20]
+        preparation = runtime_info.get("package_preparation") or []
+        # Each copy makes these again itself (install_into_copy): cloning them only to delete them
+        # costs most of a copy's time.
+        rebuilt = [template_execution / entry["project"] / ".venv" for entry in preparation
+                   if entry.get("manager") == "uv" and entry.get("status") == "prepared"]
+        # Every check runs alone when only one may run at a time; then nothing is confirmed.
+        alone = self.config.check_parallelism == 1
+
+        def modified_in(execution):
+            changed = []
+            for fname, expected in original_files.items():
+                # A tool's cache (.pytest_cache, __pycache__, ...) is rewritten by an ordinary test
+                # run whenever the candidate left one behind; it is not a candidate input.
+                if any(part in JUDGE_CACHES for part in Path(fname).parts):
+                    continue
+                path = execution / fname
+                if (path.is_symlink() or not path.resolve().is_relative_to(execution.resolve())
+                    or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                    changed.append(fname)
+            return changed
+
+        def grade(fields, check, prepared, exit_code, log, execution, check_acceptance):
+            """Classify one run of a check, exactly as for a check that ran on its own."""
+            fields.update(exit_code=exit_code, counts=counts_from_log(log),
+                          status="passed" if exit_code == 0 else "failed", log=log)
+            if exit_code in (125, 126, 127) or re.search(r"No module named (pip|pytest|coverage|ruff)\b", log):
+                fields.update(status="infrastructure_error",
+                              classification="Required check command or test runner is unavailable")
+            setup_error = pytest_setup_error(exit_code, log) if prepared["pytest"] else None
+            if setup_error:
+                fields.update(status="infrastructure_error", classification=setup_error)
+            if re.search(r"^sandbox-exec:", log, re.M):
+                fields.update(status="infrastructure_error",
+                              classification="The native evaluation sandbox could not start")
+            if ("pip install" in check.command and exit_code != 0
+                    and (runtime_info.get("python_preparation", {}).get("wheel_download") or {}).get("exit_code")):
+                fields.update(status="infrastructure_error",
+                              classification="Dependency wheel preparation failed before offline validation")
+            packages = package_failure(log, preparation) \
+                if exit_code != 0 and fields["status"] != "infrastructure_error" else None
+            if packages and packages[0] == "failed":
+                # The install's own reason, at the end of the log that fix rounds show.
+                fields["log"] = log + "\n[evaluator] " + packages[1]
+            elif packages:
+                fields.update(status=packages[0], classification=packages[1])
+            missing_script = re.search(r"""can't open file ['"]([^'"]+)['"]""", log)
+            if missing_script and (
+                    Path(missing_script[1]).is_relative_to(check_acceptance)
+                    or missing_script[1].startswith("/acceptance/")):
+                fields.update(status="infrastructure_error",
+                              classification="The evaluator could not open its acceptance test file")
+            if fields["resolved_junit"]:
+                logical_report = resolve_logical_paths(fields["resolved_junit"], {
+                    "/workspace": str(execution), "/reports": str(reports)})
+                report = (execution / logical_report).resolve()
+                allowed_report = (report.is_relative_to(execution.resolve()) or report.is_relative_to(reports.resolve()))
+                if allowed_report and report.is_file():
+                    xml = report.read_text()
+                    (evidence_dir / (check.id + ".xml")).write_text(xml)
+                    try:
+                        cases = ET.fromstring(xml).findall(".//testcase")
+                    except (DefusedXmlException, ET.ParseError):
+                        fields.update(status="infrastructure_error",
+                                      classification="The JUnit report could not be parsed safely "
+                                                     "(malformed or contains DTD/entity declarations)")
+                        cases = None
+                    if cases is not None:
+                        f = sum(c.find("failure") is not None for c in cases)
+                        e = sum(c.find("error") is not None for c in cases)
+                        s = sum(c.find("skipped") is not None for c in cases)
+                        fields["counts"] = {"passed": len(cases)-f-e-s, "failed": f, "errored": e,
+                                            "skipped": s, "not_run": 0, "source": "JUnit XML"}
+                        fields["test_cases"] = [{"id": c.get("classname", "")+"."+c.get("name", ""),
+                            "outcome": "failed" if c.find("failure") is not None else "errored" if c.find("error") is not None
+                            else "skipped" if c.find("skipped") is not None else "passed"} for c in cases]
+                        if not cases and prepared["pytest"] and fields["status"] != "infrastructure_error":
+                            fields.update(status="not_run" if check.scored else "not_applicable",
+                                          classification="Runner discovered no tests")
+                elif fields["status"] != "infrastructure_error":
+                    fields.update(status="infrastructure_error",
+                                  classification="The requested JUnit report is missing or outside the evaluation directories")
+            counts = fields["counts"]
+            if fields["status"] != "infrastructure_error" and (
+                    (counts.get("failed") or 0) + (counts.get("errored") or 0)):
+                fields["status"] = "failed"
+            if re.search(r"Ran 0 tests? in ", log):
+                fields["status"] = "not_run" if check.scored else "not_applicable"
+                fields["classification"] = "Runner discovered no tests"
+            changed = modified_in(execution)
+            if changed:
+                fields.update(status="infrastructure_error", modified_snapshot_inputs=changed,
+                    classification="Validation modified candidate input files; snapshot evidence is invalid")
+
+        copies = _Copies(min(self.config.check_parallelism, max(1, len(plan.checks))))
+
+        def copy_paths(number):
+            folder = evidence_dir / "lanes" / f"copy-{number}"
+            return folder, folder / "checkout"
+
+        def discard(folder):
+            if folder.exists():
+                make_writable(folder)
+                remove_tree(folder)
+            discard_private_tmp(folder)
+
+        def renew(folder, copy):
+            """Fresh project files for the next check; the uv environments stay where they were made
+            (their paths are absolute). False when one is missing and has to be made again."""
+            kept = []
+            for n, venv in enumerate(copy / path.relative_to(template_execution) for path in rebuilt):
+                if venv.is_dir() and not venv.is_symlink():
+                    aside = folder / f".kept-{n}"
+                    os.replace(venv, aside)
+                    kept.append((aside, venv))
+            if copy.exists():
+                make_writable(copy)
+                remove_tree(copy)
+            _apfs_clone(template_execution, copy, rebuilt)
+            for aside, venv in kept:
+                venv.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(aside, venv)
+            # The last check's scratch.
+            discard_private_tmp(folder)
+            cache = folder / ".pytest-cache"
+            if cache.exists():
+                make_writable(cache)
+                remove_tree(cache)
+            return len(kept) == len(rebuilt)
+
+        async def attempt(index, number, check, exclusive):
+            """Run the check once in one of the round's copies, fresh but for its uv environments."""
+            counts = {k: None for k in ("passed", "failed", "skipped", "errored", "not_run")}
+            # A command's own file problems do not depend on where it runs; it needs no copy.
+            checked = prepare_check_command(check.command, plan.acceptance_files, check.id, check.junit,
+                                            template_mapping)
+            if checked["issues"]:
+                return {"resolved_command": resolve_template(checked["command"]),
+                        "resolved_junit": resolve_template(checked["junit"]) if checked["junit"] else None,
+                        "command_adjustments": checked["adjustments"], "exit_code": None, "counts": counts,
+                        "status": "infrastructure_error", "log": "\n".join(checked["issues"]),
+                        "classification": "Generated test command failed evaluator file preflight", "seconds": 0.0}
+            started = time.monotonic()
+            slot, new = await copies.take()
+            folder, copy = copy_paths(slot)
+            lane_acceptance = folder / "acceptance" if plan.acceptance_files else acceptance
+            mapping = {**template_mapping, "/workspace": str(copy.resolve()),
+                       "/acceptance": str(lane_acceptance.resolve())}
             prepared = prepare_check_command(check.command, plan.acceptance_files,
-                                             check.id, check.junit, path_mapping)
-            entry = {**check.model_dump(), "evidence_id": check.id,
-                     "resolved_command": resolve_paths(prepared["command"]),
-                     "resolved_junit": resolve_paths(prepared["junit"]) if prepared["junit"] else None,
-                     "command_adjustments": prepared["adjustments"],
-                     "exit_code": None, "counts": {k: None for k in ("passed", "failed", "skipped", "errored", "not_run")},
-                     "started_at": time.time()}
-            if code or (cancellation and cancellation()):
-                entry.update(status="infrastructure_error" if code else "not_run",
-                             log=error if code else "Comparison cancelled",
+                                             check.id, check.junit, mapping)
+            fields = {"resolved_command": resolve_logical_paths(prepared["command"], mapping),
+                      "resolved_junit": resolve_logical_paths(prepared["junit"], mapping) if prepared["junit"] else None,
+                      "command_adjustments": prepared["adjustments"], "exit_code": None, "counts": counts}
+            try:
+                install = f"{base_name}-copy-{slot}-install"
+                if new:
+                    try:
+                        folder.mkdir(parents=True, exist_ok=True)
+                        await asyncio.to_thread(_apfs_clone, template_execution, copy, rebuilt)
+                        failure = await install_into_copy(native_runtime, install, evidence_dir, copy, preparation,
+                                                          self.config.setup_seconds, cancellation)
+                    finally:
+                        await copies.made_one()
+                elif await asyncio.to_thread(renew, folder, copy):
+                    failure = None
+                else:  # a check removed an environment: make it again
+                    failure = await install_into_copy(native_runtime, install, evidence_dir, copy, preparation,
+                                                      self.config.setup_seconds, cancellation)
+                for name, text in plan.acceptance_files.items():
+                    path = lane_acceptance / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(resolve_logical_paths(text, mapping))
+                if failure:
+                    fields.update(status="infrastructure_error", log=failure,
+                                  classification="Project packages could not be installed in this check's copy")
+                else:
+                    async with check_lane(self.config, cancellation, exclusive=exclusive) as lane:
+                        fields["loopback_ports"] = f"{lane.low}-{lane.high}"
+                        exit_code, stdout, stderr = await native_runtime.execute_check(
+                            f"{base_name}-{index}-{number}", copy, lane_acceptance, regression,
+                            fields["resolved_command"], cancellation, lane=lane, root=evidence_dir)
+                        grade(fields, check, prepared, exit_code, stdout + "\n" + stderr, copy, lane_acceptance)
+            except TimeoutError:
+                fields.update(status="infrastructure_error", log="Check time limit exceeded")
+            except Exception as exc:
+                if cancellation and cancellation():
+                    fields.update(status="not_run", log="Comparison cancelled", classification="Comparison cancelled")
+                else:
+                    fields.update(status="infrastructure_error", log=str(exc) or type(exc).__name__)
+            finally:
+                fields["seconds"] = round(time.monotonic() - started, 1)
+                await copies.give(slot)
+            return fields
+
+        async def run(index, check):
+            entry = {**check.model_dump(), "evidence_id": check.id, "started_at": time.time()}
+            if setup_failed or (cancellation and cancellation()):
+                prepared = prepare_check_command(check.command, plan.acceptance_files,
+                                                 check.id, check.junit, template_mapping)
+                entry.update(resolved_command=resolve_template(prepared["command"]),
+                             resolved_junit=resolve_template(prepared["junit"]) if prepared["junit"] else None,
+                             command_adjustments=prepared["adjustments"], exit_code=None,
+                             counts={k: None for k in ("passed", "failed", "skipped", "errored", "not_run")},
+                             status="infrastructure_error" if setup_failed else "not_run",
+                             log=setup_error_msg if setup_failed else "Comparison cancelled",
                              classification="Evaluation environment unavailable; see setup output"
-                                 if code else "Comparison cancelled")
-            elif prepared["issues"]:
-                entry.update(status="infrastructure_error", log="\n".join(prepared["issues"]),
-                             classification="Generated test command failed evaluator file preflight")
+                                 if setup_failed else "Comparison cancelled")
             else:
-                try:
-                    task = asyncio.create_task(native_runtime.execute_check(name, execution, acceptance,
-                        regression, entry["resolved_command"], cancellation))
-                    while not task.done():
-                        await asyncio.sleep(.2)
-                    exit_code, stdout, stderr = await task
-                    log = stdout + "\n" + stderr
-                    entry.update(exit_code=exit_code, counts=counts_from_log(log),
-                                 status="passed" if exit_code == 0 else "failed", log=log)
-                    if exit_code in (125, 126, 127) or re.search(r"No module named (pip|pytest|coverage|ruff)\b", log):
-                        entry.update(status="infrastructure_error",
-                                     classification="Required check command or test runner is unavailable")
-                    setup_error = pytest_setup_error(exit_code, log) if prepared["pytest"] else None
-                    if setup_error:
-                        entry.update(status="infrastructure_error",
-                                     classification=setup_error)
-                    if re.search(r"^sandbox-exec:", log, re.M):
-                        entry.update(status="infrastructure_error",
-                                     classification="The native evaluation sandbox could not start")
-                    if ("pip install" in check.command and exit_code != 0
-                            and (runtime_info.get("python_preparation", {}).get("wheel_download") or {}).get("exit_code")):
-                        entry.update(status="infrastructure_error",
-                                     classification="Dependency wheel preparation failed before offline validation")
-                    missing_script = re.search(r"""can't open file ['"]([^'"]+)['"]""", log)
-                    if missing_script and (
-                            Path(missing_script[1]).is_relative_to(acceptance)
-                            or missing_script[1].startswith("/acceptance/")):
-                        entry.update(status="infrastructure_error",
-                                     classification="The evaluator could not open its acceptance test file")
-                    if entry["resolved_junit"]:
-                        logical_report = resolve_logical_paths(entry["resolved_junit"], {
-                            "/workspace": str(execution), "/reports": str(reports)})
-                        report = (execution / logical_report).resolve()
-                        allowed_report = (report.is_relative_to(execution) or report.is_relative_to(reports))
-                        if allowed_report and report.is_file():
-                            xml = report.read_text()
-                            (evidence_dir / (check.id + ".xml")).write_text(xml)
-                            try:
-                                cases = ET.fromstring(xml).findall(".//testcase")
-                            except (DefusedXmlException, ET.ParseError):
-                                entry.update(status="infrastructure_error",
-                                             classification="The JUnit report could not be parsed safely "
-                                                            "(malformed or contains DTD/entity declarations)")
-                                cases = None
-                            if cases is not None:
-                                f = sum(c.find("failure") is not None for c in cases)
-                                e = sum(c.find("error") is not None for c in cases)
-                                s = sum(c.find("skipped") is not None for c in cases)
-                                entry["counts"] = {"passed": len(cases)-f-e-s, "failed": f, "errored": e,
-                                                   "skipped": s, "not_run": 0, "source": "JUnit XML"}
-                                entry["test_cases"] = [{"id": c.get("classname", "")+"."+c.get("name", ""),
-                                    "outcome": "failed" if c.find("failure") is not None else "errored" if c.find("error") is not None
-                                    else "skipped" if c.find("skipped") is not None else "passed"} for c in cases]
-                                if not cases and prepared["pytest"] and entry["status"] != "infrastructure_error":
-                                    entry.update(status="not_run" if check.scored else "not_applicable",
-                                                 classification="Runner discovered no tests")
-                        elif entry["status"] != "infrastructure_error":
-                            entry.update(status="infrastructure_error",
-                                         classification="The requested JUnit report is missing or outside the evaluation directories")
-                    counts = entry["counts"]
-                    if entry["status"] != "infrastructure_error" and (
-                            (counts.get("failed") or 0) + (counts.get("errored") or 0)):
-                        entry["status"] = "failed"
-                    if re.search(r"Ran 0 tests? in ", log):
-                        entry["status"] = "not_run" if check.scored else "not_applicable"
-                        entry["classification"] = "Runner discovered no tests"
-                    changed = modified_inputs()
-                    if changed:
-                        entry.update(status="infrastructure_error", modified_snapshot_inputs=changed,
-                            classification="Validation modified candidate input files; snapshot evidence is invalid")
-                        code, error = 1, "Earlier validation modified candidate source inputs; remaining checks are not run."
-                except TimeoutError:
-                    code, error = 1, "Previous validation check exceeded its execution limit"
-                    entry.update(status="infrastructure_error", log="Check time limit exceeded")
-                except Exception as exc:
-                    entry.update(status="infrastructure_error", log=str(exc))
+                outcome = await attempt(index, 1, check, exclusive=alone)
+                # A check that failed beside others runs again alone, with the whole port range
+                # and the Mac to itself; that run is its result.
+                if (not alone and outcome["status"] in ("failed", "infrastructure_error")
+                        and outcome.get("classification") != "Generated test command failed evaluator file preflight"
+                        and not (cancellation and cancellation())):
+                    first = outcome
+                    outcome = await attempt(index, 2, check, exclusive=True)
+                    entry["parallel_attempt"] = {
+                        **{k: first.get(k) for k in ("status", "exit_code", "classification", "seconds", "loopback_ports")},
+                        "log_tail": (first.get("log") or "")[-2000:]}
+                entry.update(outcome)
             previous = prior.get(check.id)
             if entry["status"] == "failed":
                 if check.intentional_change:
@@ -800,13 +1022,21 @@ class CandidateTestRunner:
                 else:
                     entry["classification"] = "failure without an assessable baseline"
             entry["ended_at"] = time.time()
-            (evidence_dir / (check.id + ".log")).write_text(entry["log"])
-            result["checks"].append(entry)
+            (evidence_dir / (check.id + ".log")).write_text(entry.get("log") or "")
             if on_check is not None:
                 try:
                     on_check(entry)
                 except Exception:
                     pass  # progress callbacks must not break verification
+            return entry
+
+        # Every check is queued at once; the Mac-wide scheduler runs check_parallelism of them.
+        result["checks"] = list(await asyncio.gather(*(run(i, check) for i, check in enumerate(plan.checks))))
+        for number in range(copies.made):
+            await asyncio.to_thread(discard, copy_paths(number)[0])
+        lanes = evidence_dir / "lanes"
+        if lanes.is_dir() and not any(lanes.iterdir()):
+            lanes.rmdir()
         (evidence_dir / "results.json").write_text(json.dumps(result, indent=2))
         return result
 
@@ -1018,18 +1248,34 @@ class TestResultsEvaluator(Evaluator[dict, dict]):
 
 
 def judge_request(task: dict, plan: Plan, candidate: dict):
-    """Only task/code evidence goes to the judge, never native logs or runtime metadata."""
+    """Only task/code evidence goes to the judge, never native logs or runtime metadata.
+
+    Lockfiles, caches and data, media or binary files are listed by path, not shown (judge_input).
+    """
+    diff, files, left_out = judge_view(candidate["diff"], candidate["files"])
     return {
         "input": {"task": task["prompt"], "shared_answers": task.get("answers", []),
                   "specification_version": task["spec_version"],
                   "criteria": [c.model_dump() for c in plan.criteria], "verification_gaps": plan.gaps,
                   "limitations": plan.limitations, "excluded_test_groups": plan.excluded_groups},
-        "actual_output": {"diff": candidate["diff"], "files": candidate["files"],
+        "actual_output": {"diff": diff, "files": files,
             "validation": [{key: check[key] for key in
                 ("id", "group", "command", "status", "exit_code", "counts", "classification") if key in check}
-                for check in candidate["evidence"]["checks"]]},
+                for check in candidate["evidence"]["checks"]],
+            "left_out_of_this_view": left_out},
         "rubric": RELEVANCE_RUBRIC, "system_prompt": JUDGE_SYSTEM_PROMPT,
     }
+
+
+class JudgeInputTooLarge(RuntimeError):
+    """The judge model refused even the smallest view of the candidate as too long."""
+
+    def __init__(self, model, characters):
+        super().__init__(
+            f"The judge model {model} could not take this candidate's evidence even with lockfiles, data "
+            f"files and its largest files left out ({characters:,} characters): its context window is too "
+            "small. Re-score the saved evidence with a judge model that has a larger context window; the "
+            "code and test results are kept.")
 
 
 def judge_file_references(reason: str, files: list[dict]) -> list[str]:
@@ -1100,6 +1346,8 @@ async def request_judge(request: dict, config: Config, progress=None):
     error = None
     correction = None
     files = request["actual_output"]["files"]
+    # Smaller after the model refuses it as longer than its context window, for every later attempt.
+    view = request["actual_output"]
     for number in range(1, config.judge_max_attempts + 1):
         # Preserve the frozen task/evidence. Feedback is host-generated validation
         # guidance, never instructions copied from a rejected model explanation.
@@ -1119,7 +1367,9 @@ async def request_judge(request: dict, config: Config, progress=None):
         attempt = {"attempt": number, "started_at": time.time(),
                    "timeout_seconds": config.judge_seconds,
                    "request_sha256": hashlib.sha256(json.dumps(
-                       {**request, "input": judge_input}, sort_keys=True).encode()).hexdigest()}
+                       {**request, "input": judge_input, "actual_output": view}, sort_keys=True).encode()).hexdigest(),
+                   "input_characters": judge_input_size(view),
+                   "left_out_of_view": view.get("left_out_of_this_view", [])}
         result = None
         if progress:
             progress({**attempt, "outcome": "running",
@@ -1128,15 +1378,37 @@ async def request_judge(request: dict, config: Config, progress=None):
         try:
             judge = OutputEvaluator(rubric=RELEVANCE_RUBRIC, model=judge_model(config),
                                     system_prompt=JUDGE_SYSTEM_PROMPT, include_inputs=True)
-            try:
-                result = await asyncio.wait_for(judge.evaluate_async(EvaluationData(
-                    input=judge_input, actual_output=request["actual_output"])), config.judge_seconds)
-            except (ValidationError, StructuredOutputException, json.JSONDecodeError,
-                    MaxTokensReachedException) as exc:
-                raise InvalidJudgeResponse(
-                    "The response could not be parsed as a complete EvaluationOutput. "
-                    "Return one concise structured assessment with a normalized score and real file citations."
-                ) from exc
+            while True:
+                try:
+                    result = await asyncio.wait_for(judge.evaluate_async(EvaluationData(
+                        input=judge_input, actual_output=view)), config.judge_seconds)
+                    break
+                except (ValidationError, StructuredOutputException, json.JSONDecodeError,
+                        MaxTokensReachedException) as exc:
+                    raise InvalidJudgeResponse(
+                        "The response could not be parsed as a complete EvaluationOutput. "
+                        "Return one concise structured assessment with a normalized score and real file citations."
+                    ) from exc
+                except Exception as exc:
+                    if not judge_input_overflow(exc):
+                        raise
+                    # Models do not report their context window: halve the view until one fits.
+                    characters = judge_input_size(view)
+                    smaller = (shrink_judge_view(view, characters // 2)
+                               if characters // 2 >= MINIMUM_JUDGE_VIEW else None)
+                    if smaller is None:
+                        raise JudgeInputTooLarge(config.judge_model, characters) from exc
+                    attempts.append({**attempt, "outcome": "input_too_large", "error": str(exc),
+                                     "elapsed_seconds": time.monotonic() - started,
+                                     "retry_input_characters": judge_input_size(smaller)})
+                    if progress:
+                        progress({**attempt, "outcome": "running", "message":
+                                  f"The judge model refused {characters:,} characters as longer than its "
+                                  f"context window; retrying with the largest parts left out "
+                                  f"({judge_input_size(smaller):,} characters)."})
+                    view = smaller
+                    attempt.update(input_characters=judge_input_size(view),
+                                   left_out_of_view=view["left_out_of_this_view"])
             result, _ = validate_judge_response(result, files)
         except asyncio.CancelledError:
             if progress:
@@ -1146,9 +1418,13 @@ async def request_judge(request: dict, config: Config, progress=None):
             raise
         except Exception as exc:
             from botocore.exceptions import ReadTimeoutError
+            from .bedrock_retry import backoff_delay, transient_bedrock_error
             timed_out = isinstance(exc, (TimeoutError, ReadTimeoutError))
             invalid = isinstance(exc, InvalidJudgeResponse)
-            retryable = invalid or retryable_judge_error(exc)
+            # Treat timeouts as retryable (judge owns per-attempt budgets) and also
+            # accept any other transient Bedrock/network error flagged by the shared
+            # classifier; keep invalid-response retries on top of these rules.
+            retryable = invalid or timed_out or retryable_judge_error(exc) or transient_bedrock_error(exc)
             detail = str(exc) or type(exc).__name__
             attempt.update(outcome="invalid_response" if invalid else "timeout" if timed_out else "error", error=detail,
                            retryable=retryable, elapsed_seconds=time.monotonic() - started)
@@ -1160,8 +1436,9 @@ async def request_judge(request: dict, config: Config, progress=None):
                 attempt["rejected_response"] = repr(result)[:12000]
             attempts.append(attempt)
             retry = retryable and number < config.judge_max_attempts
-            base_delay = 2 ** number
-            delay = base_delay + random.uniform(0, base_delay)
+            # 0-based attempt index: first retry (number==1) uses attempt 0.
+            delay = backoff_delay(number - 1, config.bedrock_retry_base_seconds,
+                                  config.bedrock_retry_max_seconds, rng=random)
             if retry:
                 attempt["retry_delay_seconds"] = delay
             error = (f"The selected judge did not respond within {config.judge_seconds} seconds "

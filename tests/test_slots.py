@@ -168,7 +168,7 @@ def test_slot_model_and_effort_errors_name_the_slot(worker):
 @pytest.mark.parametrize("participants,message", [
     ([{"harness": "codex"}] * 4, "A comparison supports at most 3 slots."),
     ([], "Select at least one comparison slot."),
-    ([{"harness": "gemini"}], "Slot 1: choose Claude Code, Codex or Kiro."),
+    ([{"harness": "gemini"}], "Slot 1: choose Claude Code, Codex, Kiro or GitHub Copilot."),
 ])
 def test_invalid_slots_create_nothing(worker, participants, message):
     with patch("arena.service.prepare_outputs") as prepare:

@@ -36,7 +36,7 @@
       <p class="access-note">Each browser connects separately. Your running tasks and saved work continue while you reconnect.</p>
     </section>
     <div id="workspace-content" class="hidden">
-    <section class="heading"><div><div class="eyebrow">ONE TASK. YOUR CHOICE OF CODING HARNESSES.</div><h1>Build in parallel. <span>Compare with evidence.</span></h1><p>Choose up to three slots, each Claude Code, Codex or Kiro with its own model, to work independently from the same starting point.</p></div><button id="export" class="secondary hidden">↓ Export report</button></section>
+    <section class="heading"><div><div class="eyebrow">ONE TASK. YOUR CHOICE OF CODING HARNESSES.</div><h1>Build in parallel. <span>Compare with evidence.</span></h1><p>Choose up to three slots, each Claude Code, Codex, Kiro or GitHub Copilot with its own model, to work independently from the same starting point.</p></div><button id="export" class="secondary hidden">↓ Export report</button></section>
     <section id="system-warning" class="notice hidden"></section>
     <section class="task-card" id="task-card">
       <div class="section-heading"><span class="step">01</span><h2>Shared task</h2><span id="spec-badge" class="subtle">The same starting point for selected harnesses</span><button class="text-button hidden" id="cancel-all">Cancel comparison</button></div>
@@ -60,6 +60,12 @@
           <p class="subtle">The same suite evaluates the selected harnesses. You review the proposed tests before they are developed.</p>
           <p id="test-coverage-status" class="notice hidden" role="status"></p>
         </fieldset>
+        <fieldset id="plugins-fieldset">
+          <legend>Plugins</legend>
+          <textarea id="plugins" class="monospace" rows="3" placeholder="owner/repo or git URL, one per line&#10;NAME@SOURCE · NAME@MARKETPLACE · /plugin install …"></textarea>
+          <p class="subtle">Git links, one per line, fetched fresh when the comparison starts and pinned to that commit for every slot. Each harness gets every plugin's skills and MCP servers (Claude Code the whole plugin) and picks what suits the task. Add only plugins you trust: they run with the harness's permissions.</p>
+        </fieldset>
+        <div id="comparison-plugins" class="hidden"></div>
         <p id="follow-up-block-reason" class="notice hidden" role="alert"></p>
         <div class="composer-bottom"><div class="repo-picker"><select id="project-mode" aria-label="Project type"><option value="empty">◇ Empty project</option><option value="repository">⌘ Project folder</option></select><div id="repository-controls" class="repository-controls hidden"><input id="repository" placeholder="/absolute/path/to/project" aria-label="Project folder path"><button id="browse-project" type="button" class="secondary">Browse…</button></div></div><button type="submit" class="primary" id="submit-task">Start comparison <span>↗</span></button></div>
         <details id="plan-options"><summary>Acceptance criteria &amp; validation plan <span>optional JSON</span></summary><p>A configured Strands model can derive a plan. You can provide independent acceptance tests and criteria here before development. Supplied plans keep all their explicit checks; the coverage choice applies to generated proposals.</p><textarea id="validation-plan" rows="5" placeholder='{"criteria": […], "checks": […], "acceptance_files": {…}}'></textarea></details>

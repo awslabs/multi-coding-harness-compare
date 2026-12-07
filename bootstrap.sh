@@ -55,7 +55,7 @@ usage() {
 
 Usage: ./bootstrap.sh [options]
   --set KEY=VALUE   write KEY into deploy.properties first (repeatable); see deploy.properties.example
-  --deploy          authorize agentcore-deploy (creates an IAM role, S3 objects, three AgentCore runtimes)
+  --deploy          authorize agentcore-deploy (creates an IAM role, S3 objects, four AgentCore runtimes)
   --approve TOKEN   approval token from deploy/agentcore-deploy.sh plan (required for non-pinned versions)
   --start           start the API and worker at the end and print the access URL
   --reconfigure     rewrite an existing config.toml from config.example.toml (backup kept)
@@ -262,7 +262,7 @@ elif [ "$assistant" -eq 1 ]; then
   finish 21 "assistant: apply each failed check's fix, then re-run ./bootstrap.sh"
 elif [ "$NEEDS_DEPLOY" -eq 1 ] && [ "$DEPLOY" -eq 0 ]; then
   stage preflight gate 41 "$failures" \
-    "ask the human to authorize creating or refreshing an IAM role, S3 objects and three AgentCore runtimes; then re-run ./bootstrap.sh --deploy" deploy "$extra"
+    "ask the human to authorize creating or refreshing an IAM role, S3 objects and four AgentCore runtimes (one per harness); then re-run ./bootstrap.sh --deploy" deploy "$extra"
   finish 41 "human: authorize --deploy"
 fi
 stage preflight ok 0 "runtime $RUNTIME; all prerequisites met$([ "$NEEDS_DEPLOY" -eq 1 ] && echo '; runtimes will be deployed (--deploy)')" "" none "$extra"
@@ -343,10 +343,13 @@ if [ "$NESTED" -eq 1 ]; then
   finish 42 "human: run the start command in Terminal.app"
 fi
 START_OUT="$LOGDIR/start.out"
+# At a terminal, start asks for GitHub Copilot's Amazon Bedrock API key with hidden input
+# (stdin stays the terminal); the key reaches only the worker's environment.
 if "$CLI" start > "$START_OUT" 2>&1; then
   url=$(grep -o 'http://[^ ]*' "$START_OUT" | head -1)
+  copilot=$(grep -m1 '^GitHub Copilot: ' "$START_OUT")
   stage start ok 0 "API and worker running" "" none \
-    "\"url\":$(json "$url"),\"handoff\":$(json "give the whole url to the human as is; do not open it yourself and never copy its token anywhere else")"
+    "\"url\":$(json "$url"),\"copilot\":$(json "$copilot"),\"handoff\":$(json "give the whole url to the human as is; do not open it yourself and never copy its token anywhere else; report the copilot line to the human, and never ask them to paste the Bedrock API key into this conversation")"
   finish 0 "human: open the url"
 fi
 stage start failed 33 "$(head -c 800 "$START_OUT")" "read api.log and worker.log in ${DATA_DIR:-the data directory}" assistant

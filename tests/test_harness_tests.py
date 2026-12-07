@@ -931,15 +931,25 @@ class ConfigTestStageTests(unittest.TestCase):
 
     def test_default_test_fix_rounds(self):
         config = Config()
-        self.assertEqual(config.test_fix_rounds, 2)
+        self.assertEqual(config.test_fix_rounds, 5)
 
     def test_custom_test_fix_rounds(self):
-        config = Config(test_fix_rounds=5)
-        self.assertEqual(config.test_fix_rounds, 5)
+        config = Config(test_fix_rounds=2)
+        self.assertEqual(config.test_fix_rounds, 2)
+
+    def test_the_example_configuration_has_the_default_fix_rounds(self):
+        import tomllib
+        example = tomllib.loads((Path(__file__).parent.parent / "config.example.toml").read_text())
+        self.assertEqual(example["test_fix_rounds"], Config().test_fix_rounds)
 
     def test_test_fix_rounds_zero_is_allowed(self):
         config = Config(test_fix_rounds=0)
         self.assertEqual(config.test_fix_rounds, 0)
+
+    def test_more_than_five_fix_rounds_is_rejected(self):
+        self.assertEqual(Config(test_fix_rounds=5).test_fix_rounds, 5)
+        with self.assertRaises(Exception):
+            Config(test_fix_rounds=6)
 
     def test_test_fix_rounds_negative_is_rejected(self):
         with self.assertRaises(Exception):
@@ -949,8 +959,8 @@ class ConfigTestStageTests(unittest.TestCase):
 # ── EVALUATOR_VERSION bumped ──────────────────────────────────────────────────
 
 class EvaluatorVersionTests(unittest.TestCase):
-    def test_evaluator_version_is_10(self):
-        self.assertEqual(EVALUATOR_VERSION, "10")
+    def test_evaluator_version_is_11(self):
+        self.assertEqual(EVALUATOR_VERSION, "11")
 
 
 # ── TEMPLATE_VERSION bumped ───────────────────────────────────────────────────

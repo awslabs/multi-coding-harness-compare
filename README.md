@@ -1,6 +1,6 @@
 # multi-coding-harness-compare
 
-A local chat application that dispatches development work to **Claude Code, Codex, and Kiro concurrently**, preserves their native agent loops, and evaluates their generated implementations using **Strands Evals 1.2.0**. A comparison runs up to three slots side by side, each a harness with a model ID, so one harness can be compared across models or mixed with the others.
+A local chat application that dispatches development work to **Claude Code, Codex, Kiro, and GitHub Copilot concurrently**, preserves their native agent loops, and evaluates their generated implementations using **Strands Evals 1.2.0**. A comparison runs up to three slots side by side, each a harness with a model ID, so one harness can be compared across models or mixed with the others.
 
 The application is implemented, including native adapters, a persistent worker, clarification and approval mailboxes, isolated checkouts, real command execution, custom Strands evaluators, durable history, and exports. A missing runtime, credential, model, or check produces a visible blocker or verification gap. There is no simulated coding activity or substitute implementation generator.
 
@@ -8,11 +8,11 @@ The application is implemented, including native adapters, a persistent worker, 
 
 - **Run only trusted tasks.** The harnesses execute AI-generated commands against the selected project directory. Only run comparisons on code and task descriptions you trust: repository content can contain instructions that steer agent behaviour (prompt injection).
 - **Isolation per runtime.**
-  - `agentcore`: each run executes in an isolated Bedrock AgentCore microVM in your own AWS account. Claude Code and Codex call Bedrock with the runtime's execution role; no API keys or AWS credentials are forwarded as environment variables. Harness login files found in the run's HOME (Claude Code `.credentials.json`, Codex `auth.json`, Kiro `data.sqlite3` — for example the workstation's Kiro login when `KIRO_AUTH` is `copy-host-login`) are passed to the microVM each turn as a separate S3 object under `secrets/` in the transfer prefix, encrypted with SSE-S3 (SSE-KMS when `AGENTCORE_TRANSFER_KMS_KEY_ARN` is set), and deleted after the turn; `preflight` reports any that remain. Use `agentcore` for untrusted tasks.
+  - `agentcore`: each run executes in an isolated Bedrock AgentCore microVM in your own AWS account. Claude Code and Codex call Bedrock with the runtime's execution role; no API keys or AWS credentials are forwarded as environment variables. Harness login files found in the run's HOME (Claude Code `.credentials.json`, Codex `auth.json`, Kiro `data.sqlite3` — for example the workstation's Kiro login when `KIRO_AUTH` is `copy-host-login`) are passed to the microVM each turn as a separate S3 object under `secrets/` in the transfer prefix, encrypted with SSE-S3 (SSE-KMS when `AGENTCORE_TRANSFER_KMS_KEY_ARN` is set), and deleted after the turn; `preflight` reports any that remain. GitHub Copilot calls Bedrock with the Amazon Bedrock API key entered at `start`, which travels the same way, inside that per-turn object only — never in the job tarball, the runtime's environment or a file. Use `agentcore` for untrusted tasks.
   - `native`: runs in a macOS Seatbelt default-deny sandbox. Write access is limited to the run's private directories (workspace, HOME, temporary files, and the per-run IPC bridge mailbox). Outbound HTTPS (port 443), HTTP (port 80), and DNS to any host are always allowed.
 - **Permission prompts.** `AUTO_APPROVE` in `deploy.properties` (default `false`) decides whether the harnesses' own permission prompts are answered automatically inside the run's sandbox or come to you as approval cards. See [Permission prompts](#permission-prompts-auto_approve).
 - **Local access only.** The web UI binds to `127.0.0.1` (the default `host` in `config.toml`). All API routes except the authentication endpoint (`/api/auth`) require the access token printed at start or an active session cookie, and requests whose `Host` header is not a loopback name are rejected. Binding to other interfaces is not supported: keep `host` on a loopback address (the `Host` check is not a network boundary), and do not share the access link.
-- **Credentials.** The application uses your AWS profile and the harness logins configured on this workstation. Grant only the permissions described in [`docs/iam/`](docs/iam/). To encrypt AgentCore transfer-bucket objects with a customer-managed key, set `AGENTCORE_TRANSFER_KMS_KEY_ARN` in `deploy.properties`.
+- **Credentials.** The application uses your AWS profile, the harness logins configured on this workstation, and, for GitHub Copilot, an Amazon Bedrock API key that `start` asks for with hidden input and keeps only in the worker's memory — it is never written to `deploy.properties` or any other file. Grant only the permissions described in [`docs/iam/`](docs/iam/). To encrypt AgentCore transfer-bucket objects with a customer-managed key, set `AGENTCORE_TRANSFER_KMS_KEY_ARN` in `deploy.properties`.
 - **Cost.** Comparisons invoke Bedrock models and run AgentCore runtimes in your account, which incur AWS charges. Set up [AWS Budgets](https://aws.amazon.com/aws-cost-management/aws-budgets/) alerts to monitor costs.
 - **Not for production.** This tool is provided as open-source software for evaluating coding harnesses. It is not intended for production workloads or for processing sensitive data.
 - **Reporting security issues.** See [Security issue notifications](CONTRIBUTING.md#security-issue-notifications) in `CONTRIBUTING.md`.
@@ -23,7 +23,7 @@ The application is split into two independently deployable components that share
 
 **UI application** (`arena/` + static UI): the comparison web interface, API server, worker, native adapters, evaluation engine, and preflight/setup tooling. This is what `./bootstrap.sh` installs and `multi-coding-harness-compare start` launches. It has no dependency on `harness_image/`.
 
-**Image component** (`harness_image/` + `deploy/agentcore-deploy.sh`): the AgentCore bundle builder and deployer. It resolves harness versions, builds deployment zips, creates the IAM execution role, and creates or refreshes the three AgentCore runtime resources. It runs without the UI application installed — any AI coding assistant can deploy without having the full API/worker environment.
+**Image component** (`harness_image/` + `deploy/agentcore-deploy.sh`): the AgentCore bundle builder and deployer. It resolves harness versions, builds deployment zips, creates the IAM execution role, and creates or refreshes the four AgentCore runtime resources (one per harness). It runs without the UI application installed — any AI coding assistant can deploy without having the full API/worker environment.
 
 Interface between the two:
 
@@ -54,9 +54,11 @@ and kept in sync by `tests/test_docs_questions.py`.
 
 `AUTO_APPROVE` has a default rather than a placeholder, so bootstrap does not stop for it: ask it anyway, recommend `true`, and tell the user what each value does ([Permission prompts](#permission-prompts-auto_approve)) before recording the answer with `./bootstrap.sh --set AUTO_APPROVE=true` or `--set AUTO_APPROVE=false`.
 
+**GitHub Copilot needs an Amazon Bedrock API key, and it is not a `deploy.properties` value.** Tell the user, with those questions, to keep an Amazon Bedrock API key ready (Amazon Bedrock console → API keys). `start` — `./bootstrap.sh --start` run in Terminal.app, or `multi-coding-harness-compare start` — asks for it with hidden input, or takes `COPILOT_PROVIDER_API_KEY` from that shell; Enter skips GitHub Copilot. Never ask the user to paste the key into the conversation, and never write it to a file. When start had no terminal to ask in, its JSON line's `copilot` field says so: relay it.
+
 Optional keys with useful defaults (override only when a check's `fix` names one):
-`JUDGE_MODEL`, `PLANNING_MODEL`, `CLAUDE_MODEL`, `CODEX_MODEL`, `KIRO_MODEL` (Bedrock inference
-profiles enabled in `AWS_REGION`); `SERVICE_PORT` (default 8765); `DATA_DIR` (default `.arena`);
+`JUDGE_MODEL`, `PLANNING_MODEL`, `CLAUDE_MODEL`, `CODEX_MODEL`, `KIRO_MODEL`, `COPILOT_MODEL` (Bedrock inference
+profiles enabled in `AWS_REGION`; `COPILOT_MODEL` may also be an on-demand model ID); `COPILOT_MODE` (default `autopilot`); `SERVICE_PORT` (default 8765); `DATA_DIR` (default `.arena`);
 `AWS_ACCOUNT_ID` (enables drift checks); `AGENTCORE_*` names (keep identical across workstations
 sharing one account); `*_CLI_PATH` / `*_HOME_TEMPLATE`; `CODEX_PROVIDER`; harness configuration
 keys (`*_CONFIG_DIR`, `*_SKILLS_DIRS`, `*_STEERING_FILES`, `*_MCP_CONFIG`). See the
@@ -84,15 +86,15 @@ On a fresh clone, this is the ordered sequence from first command to first compa
 
 1. **Questions asked.** The first `./bootstrap.sh` run installs dependencies, runs tests, and stops at exit 20 with the list of unanswered `deploy.properties` keys and the question for each: `RUNTIME`, `KIRO_AUTH`, `AWS_PROFILE`, `AWS_REGION`, `S3_BUCKET`, `REPOSITORY_ROOTS`. Supply them with `--set KEY=VALUE`; they are written to `deploy.properties` and never need to be repeated.
 
-2. **Prerequisites checked.** After the answers are supplied, **preflight** checks every prerequisite read-only — host, harness logins, Codex provider configuration, AWS identity, S3 access, Bedrock model availability (`JUDGE_MODEL` and `PLANNING_MODEL`, and under `agentcore` also `CLAUDE_MODEL` and `CODEX_MODEL`, must be active inference profiles in `AWS_REGION`; `KIRO_MODEL` is a Kiro model name, not a Bedrock profile), and AgentCore runtimes — before writing anything. Failed checks list a `gate` (`human`, `assistant`, or `deploy`) and an exact `fix`. See [docs/launch-runbook.md](docs/launch-runbook.md) for the full check table.
+2. **Prerequisites checked.** After the answers are supplied, **preflight** checks every prerequisite read-only — host, harness logins, Codex provider configuration, AWS identity, S3 access, Bedrock model availability (`JUDGE_MODEL` and `PLANNING_MODEL`, under `agentcore` also `CLAUDE_MODEL` and `CODEX_MODEL`, and on either runtime `COPILOT_MODEL`, must be active inference profiles in `AWS_REGION`; `KIRO_MODEL` is a Kiro model name, not a Bedrock profile), and AgentCore runtimes — before writing anything. Failed checks list a `gate` (`human`, `assistant`, or `deploy`) and an exact `fix`. See [docs/launch-runbook.md](docs/launch-runbook.md) for the full check table.
 
 3. **Files written.** Once preflight passes, **setup** copies `config.example.toml` to `config.toml` (kept on subsequent runs) and writes every deployment-specific value to `deploy.properties`.
 
-4. **AgentCore runtimes.** If the account has no runtimes yet, or `deploy.properties` names a harness version the runtimes do not run, preflight stops with exit 41. The human first reviews `deploy.properties` (its path and values) and confirms it is accurate, then authorizes `./bootstrap.sh --deploy`, which creates or updates an IAM role, the deployment bundles in S3, and three AgentCore runtimes. Preferably the human runs the deploy themselves: `! ./bootstrap.sh --deploy --start` in an assistant that runs `!`-prefixed input as a shell command, or `./bootstrap.sh --deploy --start` in Terminal.app. A second workstation in the same account never needs `--deploy`: runtimes are discovered by name (see **Moving to a second workstation** in [docs/launch-runbook.md](docs/launch-runbook.md)).
+4. **AgentCore runtimes.** If the account has no runtimes yet, or `deploy.properties` names a harness version the runtimes do not run, preflight stops with exit 41. The human first reviews `deploy.properties` (its path and values) and confirms it is accurate, then authorizes `./bootstrap.sh --deploy`, which creates or updates an IAM role, the deployment bundles in S3, and four AgentCore runtimes (one per harness; a deployment made before GitHub Copilot was added gains its `<prefix>_copilot` runtime, and the other three are refreshed in place). Preferably the human runs the deploy themselves: `! ./bootstrap.sh --deploy --start` in an assistant that runs `!`-prefixed input as a shell command, or `./bootstrap.sh --deploy --start` in Terminal.app. A second workstation in the same account never needs `--deploy`: runtimes are discovered by name (see **Moving to a second workstation** in [docs/launch-runbook.md](docs/launch-runbook.md)).
 
-5. **First start.** `./bootstrap.sh --start` runs probe (confirms runtimes are reachable and paths are writable inside the microVM), doctor (confirms auth, models, and S3), then starts the API and worker. It prints the access URL; give the full URL including the `#token=…` fragment to the user. **A new machine has no model lists yet**: opening the UI fetches them, and on `agentcore` that first fetch starts cold microVMs, so it can take a few minutes. The dropdowns fill in when it finishes, and a comparison cannot be started with a model that is not in them.
+5. **First start.** `./bootstrap.sh --start` runs probe (confirms runtimes are reachable and paths are writable inside the microVM), doctor (confirms auth, models, and S3), then starts the API and worker. Run from Terminal.app, start asks for GitHub Copilot's Amazon Bedrock API key with hidden input (Enter skips GitHub Copilot). It prints the access URL; give the full URL including the `#token=…` fragment to the user. **A new machine has no model lists yet**: opening the UI fetches them, and on `agentcore` that first fetch starts cold microVMs, so it can take a few minutes. The dropdowns fill in when it finishes, and a comparison cannot be started with a model that is not in them.
 
-6. **What travels into runs and what does not.** Under `agentcore`, Claude and Codex authenticate through the runtime execution role — no API key or credential file is forwarded; under `native` they use this workstation's own logins. On both runtimes only an allowlist of non-secret configuration is copied into each run: `settings.json` and `CLAUDE.md` for Claude; `config.toml`, `AGENTS.md` and `AGENTS.override.md` (when present) for Codex. A configured `*_HOME_TEMPLATE` is copied whole instead. Claude's model-policy keys (`model`, `availableModels`, `enforceAvailableModels`, `modelOverrides`, `fallbackModel`, `modelSettings`, `effortLevel`, and `env.ANTHROPIC_MODEL`) are removed from the copied `settings.json`, so the comparison's model and effort win over your personal Claude Code settings. Kiro uses its own login (copied from the host or made in a dedicated HOME, per `KIRO_AUTH`).
+6. **What travels into runs and what does not.** Under `agentcore`, Claude and Codex authenticate through the runtime execution role — no API key or credential file is forwarded; under `native` they use this workstation's own logins. On both runtimes only an allowlist of non-secret configuration is copied into each run: `settings.json` and `CLAUDE.md` for Claude; `config.toml`, `AGENTS.md` and `AGENTS.override.md` (when present) for Codex. A configured `*_HOME_TEMPLATE` is copied whole instead. Claude's model-policy keys (`model`, `availableModels`, `enforceAvailableModels`, `modelOverrides`, `fallbackModel`, `modelSettings`, `effortLevel`, and `env.ANTHROPIC_MODEL`) are removed from the copied `settings.json`, so the comparison's model and effort win over your personal Claude Code settings. Kiro uses its own login (copied from the host or made in a dedicated HOME, per `KIRO_AUTH`). GitHub Copilot uses the Amazon Bedrock API key entered at `start`, in its environment only, with `settings.json`, `copilot-instructions.md`, `mcp-config.json`, `instructions/`, `agents/`, `skills/` and `hooks/` copied from `~/.copilot` — never `config.json` or `providers.json`.
 
 7. **First comparison.** Open the URL. In **New comparison**: describe a task; set up to three comparison slots, each a coding harness and a model ID (a harness may fill several slots; at least one slot must be ON); choose each slot's model (or keep the configured default — validated against the fetched catalogue); optionally choose a project folder; choose Small suite or Comprehensive test coverage; optionally supply a validation plan; click **Start comparison**. OFF slots receive no task prompt and have no coding run created. Answer any clarification cards. When the comparison reaches `waiting_test_review`, a human must **Approve tests for selected harnesses** in the Review tests panel before evaluation can run.
 
@@ -102,6 +104,19 @@ On a fresh clone, this is the ordered sequence from first command to first compa
 
 10. **Stop and restart.** `multi-coding-harness-compare stop` stops the API and worker (refusing if a run is in progress unless `--force` is passed). To apply a changed value: stop, then `./bootstrap.sh --set KEY=VALUE --start`. **Resume** in the UI continues interrupted runs.
 
+**Inference providers.** GitHub Copilot is designed to work with Amazon Bedrock inference through an
+Amazon Bedrock API key, and that key is a prerequisite for every GitHub Copilot slot, on both runtimes (see
+**GitHub Copilot uses an Amazon Bedrock API key** under
+[Authentication on a new workstation](#authentication-on-a-new-workstation)). Copilot CLI's own
+bring-your-own-key settings can name other providers, and the code could be modified to accommodate them,
+but other inference providers for GitHub Copilot are not in scope for this codebase. Claude Code, Codex and
+Kiro need no Amazon Bedrock API key. In local mode (`RUNTIME = native`), Claude Code and Codex use this
+Mac's own setup: an AWS profile for Amazon Bedrock, or another cloud provider's profile or credentials that
+their own configuration names (see **Reuse working macOS CLIs** under
+[Authentication and native configuration](#authentication-and-native-configuration)). On `agentcore` they
+call Bedrock with the runtime's execution role, and Kiro uses its own login on both. The app itself still
+uses the AWS profile below for S3 and its judge and planning models.
+
 **Prerequisites**, all checked before anything is written:
 
 | Prerequisite | Needed for | Checked by |
@@ -109,17 +124,18 @@ On a fresh clone, this is the ordered sequence from first command to first compa
 | macOS with `/usr/bin/sandbox-exec` (Apple silicon or Intel, including EC2 Mac) | always; evaluation runs in a local Seatbelt sandbox | host |
 | Xcode Command Line Tools (`git`) | always | host — a human installs with `xcode-select --install` |
 | `uv` | always; it installs Python 3.12 | host — `./bootstrap.sh --install-uv` installs it |
-| An AWS profile reaching one account that holds the S3 bucket, the Bedrock models (`JUDGE_MODEL`, `PLANNING_MODEL`, and under `agentcore` `CLAUDE_MODEL`/`CODEX_MODEL`) and, for `agentcore`, the AgentCore runtimes. `KIRO_MODEL` is a Kiro-native model ID and is not a Bedrock prerequisite. See [`docs/iam/workstation-policy.json`](docs/iam/workstation-policy.json) for the exact workstation action list. | always | preflight: identity, bucket, model and runtime checks |
+| An AWS profile reaching one account that holds the S3 bucket, the Bedrock models (`JUDGE_MODEL`, `PLANNING_MODEL`, `COPILOT_MODEL`, and under `agentcore` `CLAUDE_MODEL`/`CODEX_MODEL`) and, for `agentcore`, the AgentCore runtimes. `KIRO_MODEL` is a Kiro-native model ID and is not a Bedrock prerequisite. See [`docs/iam/workstation-policy.json`](docs/iam/workstation-policy.json) for the exact workstation action list. | always | preflight: identity, bucket, model and runtime checks |
 | A Kiro login | always (Kiro has no execution-role path) | preflight — `kiro-cli login` is a browser flow a person completes |
+| An Amazon Bedrock API key for GitHub Copilot (its principal needs `bedrock:CallWithBearerToken` and invoke access to `COPILOT_MODEL`) | GitHub Copilot slots, on either runtime | `start` asks for it; a person types it in Terminal.app |
 | Codex provider configuration selecting Amazon Bedrock with no `profile` key | `agentcore` | preflight |
-| `codex` and `kiro-cli` on `PATH` (or `*_CLI_PATH`), and Claude Code and Codex logins | `native` | preflight |
-| IAM, S3 and AgentCore permissions to create the execution role and three runtimes, plus network access to the Kiro download URL; see [`docs/iam/deployer-policy.json`](docs/iam/deployer-policy.json) for the exact action list (includes `iam:PassRole` scoped to the execution role ARN with `iam:PassedToService bedrock-agentcore.amazonaws.com` — the placeholder policy uses `role/*`; run `python -m harness_image policy --kind deployer` with a configured role name to narrow the scope — `bedrock-agentcore:CreateAgentRuntime`, `UpdateAgentRuntime`, `GetAgentRuntime`, `ListAgentRuntimes`). The execution role inline policy is in [`docs/iam/execution-policy.json`](docs/iam/execution-policy.json). | `--deploy` only | deploy |
+| `codex`, `kiro-cli` and `copilot` on `PATH` (or `*_CLI_PATH`), and Claude Code and Codex logins; install GitHub Copilot CLI from the npm registry with `npm install -g @github/copilot@<COPILOT_HARNESS_VERSION>` | `native` | preflight |
+| IAM, S3 and AgentCore permissions to create the execution role and four runtimes, plus network access to the Kiro download URL and the npm registry; see [`docs/iam/deployer-policy.json`](docs/iam/deployer-policy.json) for the exact action list (includes `iam:PassRole` scoped to the execution role ARN with `iam:PassedToService bedrock-agentcore.amazonaws.com` — the placeholder policy uses `role/*`; run `python -m harness_image policy --kind deployer` with a configured role name to narrow the scope — `bedrock-agentcore:CreateAgentRuntime`, `UpdateAgentRuntime`, `GetAgentRuntime`, `ListAgentRuntimes`). The execution role inline policy is in [`docs/iam/execution-policy.json`](docs/iam/execution-policy.json). | `--deploy` only | deploy |
 | A local data directory (not iCloud/Dropbox/OneDrive or a network share), 3 GB free, a free `SERVICE_PORT` | always | preflight |
-| Node.js (for `npm`) | `--deploy` (to vendor Codex via `npm pack`); also the `tests/*.cjs` UI tests | deploy / tests (skipped without it) |
+| Node.js (for `npm`) | `--deploy` (to vendor Codex via `npm pack`); `native` GitHub Copilot (npm's `copilot` launcher); also the `tests/*.cjs` UI tests | deploy / tests (skipped without it) |
 
 **Inputs** live in `deploy.properties` (see **Deployment properties** below) and are asked once, before setup: `RUNTIME` (`agentcore`, recommended, or `native`), `KIRO_AUTH` (`copy-host-login` or `login-in-home`), `AWS_PROFILE`, `AWS_REGION`, `S3_BUCKET` and `REPOSITORY_ROOTS`. The first run copies `deploy.properties.example` and reports each unanswered key with the question to ask.
 
-**Human gates** — everything else is unattended: answering the inputs; reviewing `deploy.properties` before acting on preflight's result or deploying; `kiro-cli login`; authorizing `--deploy` when the account has no AgentCore runtimes yet, or the cached ones no longer match the configuration (exit 41; it creates or refreshes an IAM role, S3 objects and three runtimes); running `start` from Terminal.app when the assistant's shell is itself sandboxed (exit 42); and approving the shared test review in the UI on the first comparison. The exit codes are listed in `./bootstrap.sh --help` and [`AGENTS.md`](AGENTS.md).
+**Human gates** — everything else is unattended: answering the inputs; reviewing `deploy.properties` before acting on preflight's result or deploying; `kiro-cli login`; authorizing `--deploy` when the account has no AgentCore runtimes yet, or the cached ones no longer match the configuration (exit 41; it creates or refreshes an IAM role, S3 objects and four runtimes); running `start` from Terminal.app when the assistant's shell is itself sandboxed (exit 42), or to type GitHub Copilot's Amazon Bedrock API key at its hidden prompt; and approving the shared test review in the UI on the first comparison. The exit codes are listed in `./bootstrap.sh --help` and [`AGENTS.md`](AGENTS.md).
 
 **No Docker or container build is involved.** The Claude Agent SDK package includes Claude Code.
 
@@ -144,7 +160,7 @@ uv pip install --python .venv/bin/python --no-deps -e .
 
 `setup` copies `config.example.toml` to `config.toml` for this workstation and writes every answer it settles — runtime, Kiro authentication, AWS profile and region, S3 bucket, repository root — to `deploy.properties` beside it (see **Deployment properties** below). Run it with no flags first to see every decision it needs, each with the flag that answers it; it writes nothing until all are resolved, and never prompts unless `--interactive` is passed on a terminal. It refuses to write a configuration this build would fail to load. When a `deploy.properties` already exists, setup takes its values as answers and rewrites only the keys it decides; `--aws-region` sets `AWS_REGION` (when neither gives one, `us-east-1`), and `--repository-root` adds a root ahead of those already listed. `preflight` is read-only: it checks every prerequisite against the configuration `deploy.properties` produces, and exits 1 while any check fails (`--offline` skips the AWS checks). Read **Authentication on a new workstation** below before choosing `--kiro-auth`. Copying `config.example.toml` to `config.toml` and `deploy.properties.example` to `deploy.properties` by hand, then replacing every `YOUR_` value, also works.
 
-Adding `--deploy` to `setup` runs `agentcore-deploy` and `agentcore-probe` in the same invocation. `--deploy` creates AWS resources — an IAM execution role, S3 objects and three AgentCore runtimes — so it is never implied; without it, setup prints those commands as ordered `next_steps`. `--transfer-bucket` overrides the bucket used for job/result transfer, which otherwise reuses `--artifact-bucket` under a separate prefix. Runtime ARNs are discovered from the account by canonical name, so a second workstation in the same account needs no ARNs and must not re-deploy to find them.
+Adding `--deploy` to `setup` runs `agentcore-deploy` and `agentcore-probe` in the same invocation. `--deploy` creates AWS resources — an IAM execution role, S3 objects and four AgentCore runtimes — so it is never implied; without it, setup prints those commands as ordered `next_steps`. `--transfer-bucket` overrides the bucket used for job/result transfer, which otherwise reuses `--artifact-bucket` under a separate prefix. Runtime ARNs are discovered from the account by canonical name, so a second workstation in the same account needs no ARNs and must not re-deploy to find them.
 
 `REPOSITORY_ROOTS` in `deploy.properties` (comma-separated) lists the directories comparisons may use; the service refuses repositories outside them. An empty project needs no repository path. In the task composer, choose **Project folder → Browse…**, open a folder, and click **Select this folder**. The picker lists directories on the machine running multi-coding-harness-compare, within `repository_roots`; it does not upload files from your browser. You can also enter an absolute path.
 
@@ -160,7 +176,7 @@ Everything that changes between users, machines and AWS accounts lives in one gi
 
 Each line is `KEY = VALUE`; `#` starts a comment, a value may reference another key as `${KEY}`, and an empty value means unset. Credentials never go here: secret-looking keys (`TOKEN`, `SECRET`, `PASSWORD`, `API_KEY`, ...) are refused, because the file holds coordinates — profile names, regions, bucket URIs, role names, paths. Each key fills the configuration fields it names, and any string in `config.toml` may also reference a key as `"${KEY}"`. A literal value in `config.toml` still wins for its field, so an existing configuration keeps working. `multi-coding-harness-compare doctor` lists every value with its source, each `config.toml` literal that overrides a property, unknown keys nothing refers to, and cached AgentCore runtimes in `.arena/agentcore-runtimes.json` whose region, account (`AWS_ACCOUNT_ID`), name prefix or transfer prefix (`AGENTCORE_TRANSFER_S3_URI`) no longer match; preflight stops on those with exit 41 (`agentcore-drift`).
 
-**Two equivalent ways to set a value**: edit the line in `deploy.properties` directly, or run `./bootstrap.sh --set KEY=VALUE`. The `--set` form validates first (refusing unknown keys, multi-line values and invalid values with exit 2, writing nothing) and then writes the value into the file. Some keys have naming rules enforced on write (`--set`, exit 2) and on load (preflight `configuration-loads`, exit 40): `AGENTCORE_RUNTIME_NAME_PREFIX` requires `[A-Za-z][A-Za-z0-9_]*` with a max of 41 characters (no hyphens); `AGENTCORE_EXECUTION_ROLE_NAME` and `AGENTCORE_INLINE_POLICY_NAME` require `[\w+=,.@-]` up to 64 and 128 characters respectively; `USER_NAMESPACE` requires `[a-z0-9][a-z0-9-]*`. See the naming-rules table in [`docs/launch-runbook.md`](docs/launch-runbook.md) and the worked example for a separate deployment.
+**Two equivalent ways to set a value**: edit the line in `deploy.properties` directly, or run `./bootstrap.sh --set KEY=VALUE`. The `--set` form validates first (refusing unknown keys, multi-line values and invalid values with exit 2, writing nothing) and then writes the value into the file. Some keys have naming rules enforced on write (`--set`, exit 2) and on load (preflight `configuration-loads`, exit 40): `AGENTCORE_RUNTIME_NAME_PREFIX` requires `[A-Za-z][A-Za-z0-9_]*` with a max of 40 characters (no hyphens), so `<prefix>_copilot` fits AgentCore's 48; `AGENTCORE_EXECUTION_ROLE_NAME` and `AGENTCORE_INLINE_POLICY_NAME` require `[\w+=,.@-]` up to 64 and 128 characters respectively; `USER_NAMESPACE` requires `[a-z0-9][a-z0-9-]*`. See the naming-rules table in [`docs/launch-runbook.md`](docs/launch-runbook.md) and the worked example for a separate deployment.
 
 Every key in `arena/properties.py::KEYS` appears below. The table is kept in sync with KEYS by `tests/test_docs_questions.py`.
 
@@ -190,30 +206,33 @@ Every key in `arena/properties.py::KEYS` appears below. The table is kept in syn
 | `AGENTCORE_ISOLATION` | `agentcore.isolation` | `agentcore-deploy`: per-user isolation adds a namespace to S3 keys and role names |
 | `AGENTCORE_TRANSFER_KMS_KEY_ARN` | `agentcore.transfer_kms_key_arn` | `agentcore-deploy`: execution role gains KMS grants |
 | `USER_NAMESPACE` | `user_namespace` | `agentcore-deploy` (per-user isolation); a restart otherwise |
-| `CLAUDE_RUNTIME_ARN`, `CODEX_RUNTIME_ARN`, `KIRO_RUNTIME_ARN` | `agentcore.runtimes.<harness>.arn` | a restart only (ARN is used at session creation) |
+| `CLAUDE_RUNTIME_ARN`, `CODEX_RUNTIME_ARN`, `KIRO_RUNTIME_ARN`, `COPILOT_RUNTIME_ARN` | `agentcore.runtimes.<harness>.arn` | a restart only (ARN is used at session creation) |
 
 **Models**
 
 | Key | Fills | Changing it needs |
 |---|---|---|
 | `JUDGE_MODEL`, `PLANNING_MODEL` | `judge_model`, `planning_model` | a restart; must be an active Bedrock inference profile in `AWS_REGION` |
-| `CLAUDE_MODEL`, `CODEX_MODEL`, `KIRO_MODEL` | `harnesses.<name>.model` | a restart (`KIRO_MODEL` is a Kiro-native model ID, not a Bedrock profile) |
+| `CLAUDE_MODEL`, `CODEX_MODEL`, `KIRO_MODEL`, `COPILOT_MODEL` | `harnesses.<name>.model` | a restart (`KIRO_MODEL` is a Kiro-native model ID, not a Bedrock profile; `COPILOT_MODEL` is a Bedrock model or inference profile served through the Anthropic Messages API or an OpenAI-compatible API, of any provider, and GitHub Copilot needs it or a slot model) |
+| `COPILOT_MODE` | `harnesses.copilot.mode` | a restart; `autopilot` (default) or `agent` |
+| `COPILOT_PROVIDER_BASE_URL` | `harnesses.copilot.provider` | a restart; unset (the default), each model goes to the Bedrock runtime in `AWS_REGION` at the API that serves it — `/anthropic` for Claude, `/openai/v1` for the others; set, every Copilot model goes to that one URL (a gateway) |
 
 **Native CLI and home templates**
 
 | Key | Fills | Changing it needs |
 |---|---|---|
-| `CLAUDE_CLI_PATH`, `CODEX_CLI_PATH`, `KIRO_CLI_PATH` | `harnesses.<name>.cli_path` | a restart |
-| `CLAUDE_HOME_TEMPLATE`, `CODEX_HOME_TEMPLATE`, `KIRO_HOME_TEMPLATE` | `harnesses.<name>.home_template` | a restart |
+| `CLAUDE_CLI_PATH`, `CODEX_CLI_PATH`, `KIRO_CLI_PATH`, `COPILOT_CLI_PATH` | `harnesses.<name>.cli_path` | a restart |
+| `CLAUDE_HOME_TEMPLATE`, `CODEX_HOME_TEMPLATE`, `KIRO_HOME_TEMPLATE`, `COPILOT_HOME_TEMPLATE` | `harnesses.<name>.home_template` | a restart |
 
 **Harness image build (all need `agentcore-deploy`)**
 
 | Key | Fills | Changing it needs |
 |---|---|---|
-| `CLAUDE_HARNESS_SOURCE`, `CODEX_HARNESS_SOURCE`, `KIRO_HARNESS_SOURCE` | `harnesses.<name>.harness_source` | `agentcore-deploy`: bundle is rebuilt |
-| `CLAUDE_HARNESS_VERSION`, `CODEX_HARNESS_VERSION`, `KIRO_HARNESS_VERSION` | `harnesses.<name>.harness_version` | `agentcore-deploy`: the bundle is rebuilt for the new version, in place; until then preflight reports the change (exit 41) |
+| `CLAUDE_HARNESS_SOURCE`, `CODEX_HARNESS_SOURCE`, `KIRO_HARNESS_SOURCE`, `COPILOT_HARNESS_SOURCE` | `harnesses.<name>.harness_source` | `agentcore-deploy`: bundle is rebuilt |
+| `CLAUDE_HARNESS_VERSION`, `CODEX_HARNESS_VERSION`, `KIRO_HARNESS_VERSION`, `COPILOT_HARNESS_VERSION` | `harnesses.<name>.harness_version` | `agentcore-deploy`: the bundle is rebuilt for the new version, in place; until then preflight reports the change (exit 41) |
 | `HARNESS_TRUSTED_SOURCES` | `harness_image.trusted_sources` | `agentcore-deploy`: next bundle fetch uses new allowlist |
 | `KIRO_DOWNLOAD_URL` | `harness_image.kiro_download_url` | `agentcore-deploy`: used on next Kiro bundle fetch |
+| `COPILOT_DOWNLOAD_URL` | `harness_image.copilot_download_url` | `agentcore-deploy`: used on next GitHub Copilot bundle fetch (unset: the npm registry tarball, verified against its published sha512) |
 | `HARNESS_IMAGE_WORKSTATION_CONFIG` | `harness_image.workstation_config` | `agentcore-deploy`: next bundle bakes or omits workstation config snapshot |
 
 **Harness configuration (all need a restart)**
@@ -221,16 +240,16 @@ Every key in `arena/properties.py::KEYS` appears below. The table is kept in syn
 | Key | Fills | Changing it needs |
 |---|---|---|
 | `HARNESS_CONFIG_DEFAULT_CHOICE` | `harness_config_default_choice` | a restart; unset: `overrides` on agentcore, `default` on native |
-| `CLAUDE_CONFIG_DIR`, `CODEX_CONFIG_DIR`, `KIRO_CONFIG_DIR` | `harnesses.<name>.config_dir` | a restart; read only when the effective choice is `default` |
-| `CLAUDE_CONFIG_INCLUDE`, `CODEX_CONFIG_INCLUDE`, `KIRO_CONFIG_INCLUDE` | `harnesses.<name>.config_include` | a restart |
-| `CLAUDE_CONFIG_EXCLUDE`, `CODEX_CONFIG_EXCLUDE`, `KIRO_CONFIG_EXCLUDE` | `harnesses.<name>.config_exclude` | a restart |
-| `CLAUDE_SKILLS_DIRS`, `CODEX_SKILLS_DIRS`, `KIRO_SKILLS_DIRS` | `harnesses.<name>.skills_dirs` | a restart |
-| `CLAUDE_STEERING_FILES`, `CODEX_STEERING_FILES`, `KIRO_STEERING_FILES` | `harnesses.<name>.steering_files` | a restart |
-| `CLAUDE_MCP_CONFIG`, `CODEX_MCP_CONFIG`, `KIRO_MCP_CONFIG` | `harnesses.<name>.mcp_config` | a restart |
-| `CLAUDE_CONFIG_S3_URI`, `CODEX_CONFIG_S3_URI`, `KIRO_CONFIG_S3_URI` | `harnesses.<name>.config_s3_uri` | a restart |
+| `CLAUDE_CONFIG_DIR`, `CODEX_CONFIG_DIR`, `KIRO_CONFIG_DIR`, `COPILOT_CONFIG_DIR` | `harnesses.<name>.config_dir` | a restart; read only when the effective choice is `default` |
+| `CLAUDE_CONFIG_INCLUDE`, `CODEX_CONFIG_INCLUDE`, `KIRO_CONFIG_INCLUDE`, `COPILOT_CONFIG_INCLUDE` | `harnesses.<name>.config_include` | a restart |
+| `CLAUDE_CONFIG_EXCLUDE`, `CODEX_CONFIG_EXCLUDE`, `KIRO_CONFIG_EXCLUDE`, `COPILOT_CONFIG_EXCLUDE` | `harnesses.<name>.config_exclude` | a restart |
+| `CLAUDE_SKILLS_DIRS`, `CODEX_SKILLS_DIRS`, `KIRO_SKILLS_DIRS`, `COPILOT_SKILLS_DIRS` | `harnesses.<name>.skills_dirs` | a restart |
+| `CLAUDE_STEERING_FILES`, `CODEX_STEERING_FILES`, `KIRO_STEERING_FILES`, `COPILOT_STEERING_FILES` | `harnesses.<name>.steering_files` | a restart |
+| `CLAUDE_MCP_CONFIG`, `CODEX_MCP_CONFIG`, `KIRO_MCP_CONFIG`, `COPILOT_MCP_CONFIG` | `harnesses.<name>.mcp_config` | a restart |
+| `CLAUDE_CONFIG_S3_URI`, `CODEX_CONFIG_S3_URI`, `KIRO_CONFIG_S3_URI`, `COPILOT_CONFIG_S3_URI` | `harnesses.<name>.config_s3_uri` | a restart |
 | `CLAUDE_INHERIT_HOST_SETUP`, `CODEX_INHERIT_HOST_SETUP`, `KIRO_INHERIT_HOST_SETUP` | `harnesses.<name>.inherit_host_setup` | a restart (`native` only; refused on `agentcore`) |
-| `AUTO_APPROVE` | `harnesses.<name>.auto_approve` for all three harnesses (default `false`; see [Permission prompts](#permission-prompts-auto_approve)) | a restart |
-| `CLAUDE_ENV_PASSTHROUGH`, `CODEX_ENV_PASSTHROUGH`, `KIRO_ENV_PASSTHROUGH` | `harnesses.<name>.env` | a restart |
+| `AUTO_APPROVE` | `harnesses.<name>.auto_approve` for every harness (default `false`; see [Permission prompts](#permission-prompts-auto_approve)) | a restart |
+| `CLAUDE_ENV_PASSTHROUGH`, `CODEX_ENV_PASSTHROUGH`, `KIRO_ENV_PASSTHROUGH`, `COPILOT_ENV_PASSTHROUGH` | `harnesses.<name>.env` | a restart |
 | `CODEX_PROVIDER` | `harnesses.codex.provider` | a restart |
 
 Relative paths resolve against the directory holding `deploy.properties`. The defaults for the AgentCore names are the names existing deployments already use, so introducing the file needs no redeploy. To move to another machine of the same account, copy `deploy.properties`, then run `./bootstrap.sh --set REPOSITORY_ROOTS=… --start` (plus any other machine-local path) — runtimes are found by name, so no deploy. For a new account, set the AWS keys and bucket; preflight then stops at exit 41 until a human authorizes `./bootstrap.sh --deploy`, which rewrites the cached runtime records.
@@ -245,14 +264,14 @@ Open the local access URL printed by `multi-coding-harness-compare start` or `mu
 
 The default port is 8765; set `SERVICE_PORT` in `deploy.properties` to use another. The API requires the session cookie or a Bearer token, is loopback-only by default, and rejects cross-origin mutations and unexpected Host headers. It is a single-user application, not a multi-tenant internet service.
 
-The API and worker are separate processes. Closing or refreshing the browser does not stop work. Run these two commands under your preferred process supervisor if they must survive logout. Only one worker may own a data directory; its file lock prevents duplicate dispatch, while that worker has capacity for three simultaneous harnesses per comparison.
+The API and worker are separate processes. Closing or refreshing the browser does not stop work. Run these two commands under your preferred process supervisor if they must survive logout. Only one worker may own a data directory; its file lock prevents duplicate dispatch, while that worker has capacity for three simultaneous slots per comparison.
 
 Claude's adapter checks that multi-coding-harness-compare's `arena` clarification bridge has connected before submitting the task prompt. It waits up to `setup_seconds` and retries a failed bridge connection once. A bridge startup failure is reported directly, without consuming a model turn that cannot call the required clarification tools.
 
 ## Assign a task
 
 1. Click **New comparison** and describe the development task.
-2. Set up to three comparison slots, each a coding harness and a model ID. The form starts with Claude Code, Codex and Kiro, all ON. Any harness may fill several slots, with different models or the same one, in any mix with the others; **Add slot** and **Remove slot** change the number of slots. In each slot, choose a model or keep the harness's configured/native default, and optionally its effort and configuration. Each slot has its own ON/OFF switch, and at least one must stay ON. OFF slots keep their settings, but their controls are disabled and they are omitted from the submission.
+2. Set up to three comparison slots, each a coding harness and a model ID. The form starts with Claude Code, Codex and Kiro, all ON; any slot's harness can be switched to GitHub Copilot. Any harness may fill several slots, with different models or the same one, in any mix with the others; **Add slot** and **Remove slot** change the number of slots. In each slot, choose a model or keep the harness's configured/native default, and optionally its effort and configuration. Each slot has its own ON/OFF switch, and at least one must stay ON. OFF slots keep their settings, but their controls are disabled and they are omitted from the submission.
 3. Choose **Empty project** or **Project folder → Browse… → Select this folder**.
 4. Choose **Small suite** (the default) or **Comprehensive** test coverage.
 5. Optionally supply an independent validation plan, then click **Start comparison**. Answer any clarification cards that appear.
@@ -311,6 +330,8 @@ multi-coding-harness-compare setup --repository-root=/abs/path/to/projects --aws
 
 Use `--runtime=native` in place of `--runtime=agentcore --deploy` to run harnesses locally instead; the Kiro choice is the same either way, because Kiro has no execution-role path on either runtime.
 
+**GitHub Copilot uses an Amazon Bedrock API key on both runtimes.** The key is a prerequisite for GitHub Copilot slots: the harness is designed for Amazon Bedrock inference, and other inference providers are not in scope for this codebase (see **Inference providers** under [Start](#start)). GitHub Copilot CLI reaches Amazon Bedrock through its own bring-your-own-key settings, so it needs no GitHub sign-in or Copilot subscription, and it cannot use the execution role. Copilot speaks the Anthropic Messages API and the OpenAI Chat Completions and Responses APIs, and the Bedrock runtime serves all three, so a Copilot slot can use any Bedrock model served through one of them, whatever its provider. The model picks Copilot's provider settings: Claude gets `COPILOT_PROVIDER_TYPE=anthropic` and `https://bedrock-runtime.<AWS_REGION>.amazonaws.com/anthropic`; OpenAI GPT-5 and later get `COPILOT_PROVIDER_TYPE=openai` with `COPILOT_PROVIDER_WIRE_API=responses`, and every other model (gpt-oss, Qwen, DeepSeek, Mistral, Kimi, GLM, MiniMax, Nemotron, Gemma, Grok, ...) `COPILOT_PROVIDER_WIRE_API=completions`, both at `https://bedrock-runtime.<AWS_REGION>.amazonaws.com/openai/v1`. Models Bedrock offers only through InvokeModel and Converse (Claude Sonnet 4.6 and earlier, Amazon Nova, Meta Llama, Cohere, AI21) are not listed for Copilot, and a Copilot slot refuses them. `COPILOT_PROVIDER_BASE_URL` replaces the URL for every model, for a gateway. Keep an Amazon Bedrock API key ready (Amazon Bedrock console → API keys; its principal needs `bedrock:CallWithBearerToken` and invoke access to the models Copilot slots use, for the Responses API also on the account's default project). It is never a `deploy.properties` value (the file refuses key-like names) and never written to any file: `start` run in Terminal.app asks for it with hidden input, or takes `COPILOT_PROVIDER_API_KEY` from that shell, and gives it to the worker process only. Native runs receive it through `COPILOT_ENV_PASSTHROUGH`; each AgentCore turn receives it in the encrypted per-turn `secrets/` object, deleted after the turn. Copilot keeps forwarded names out of its shell and MCP server environments (`--secret-env-vars`). A Copilot slot started without a key stops with an error that says how to provide one.
+
 `multi-coding-harness-compare setup` writes `config.toml` and `deploy.properties` and prints JSON. It never prompts: with a decision unresolved it reports that decision, the flag that settles it, and the line it would write, then exits non-zero having written nothing — so an agent driving setup is never left waiting on stdin. `--interactive` prompts instead, but only on a real terminal; without one it falls back to the same report. Add `--force` to replace an existing `config.toml` (the previous file is kept as `config.toml.backup`).
 
 With `--kiro-auth=login-in-home`, setup prints a `next_steps` entry: run `kiro-cli login` with `HOME` set to a dedicated directory and point `harnesses.kiro.home_template` at it. That is a browser device flow a person must complete; it cannot be automated.
@@ -323,7 +344,7 @@ multi-coding-harness-compare doctor
 
 `doctor` is read-only and safe to call repeatedly. It reports, per harness, the authentication method, the configuration directory in use, and which secrets it is withholding; plus whether independent evaluation is enabled, whether each `repository_roots` entry exists, and whether the artifact prefix is reachable. It lists every blocker in `blockers` and exits non-zero while any remain.
 
-Without `home_template`, each harness's non-secret configuration comes from the directory its own CLI uses on this operating system — `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, and `~/Library/Application Support/kiro-cli` on macOS or `~/.local/share/kiro-cli` elsewhere. Only an allowlist travels: `settings.json` and `CLAUDE.md` for Claude, `config.toml`, `AGENTS.md` and `AGENTS.override.md` (when present) for Codex. Logins (`.credentials.json`, `auth.json`, `data.sqlite3`) are withheld unless named in that harness's `refresh_files`. This is why moving the checkout to another workstation needs no absolute paths in `config.toml`. An explicitly configured `home_template` is still copied whole, because that directory was assembled for the purpose. A harness's configuration directory is protected from coding runs the same way a configured template is.
+Without `home_template`, each harness's non-secret configuration comes from the directory its own CLI uses on this operating system — `$CLAUDE_CONFIG_DIR` or `~/.claude`, `$CODEX_HOME` or `~/.codex`, `~/Library/Application Support/kiro-cli` on macOS or `~/.local/share/kiro-cli` elsewhere, and `$COPILOT_HOME` or `~/.copilot`. Only an allowlist travels: `settings.json` and `CLAUDE.md` for Claude, `config.toml`, `AGENTS.md` and `AGENTS.override.md` (when present) for Codex, `settings.json`, `copilot-instructions.md` and `mcp-config.json` for GitHub Copilot (never its `config.json` or `providers.json`). Logins (`.credentials.json`, `auth.json`, `data.sqlite3`) are withheld unless named in that harness's `refresh_files`. This is why moving the checkout to another workstation needs no absolute paths in `config.toml`. An explicitly configured `home_template` is still copied whole, because that directory was assembled for the purpose. A harness's configuration directory is protected from coding runs the same way a configured template is.
 
 **Claude model policy keys are stripped from the run HOME.** After copying or refreshing the Claude settings to the run's private HOME (both the template path and the default `.claude/settings.json` path, and in `inherit_host_setup` mode), multi-coding-harness-compare removes the following keys from `<home>/.claude/settings.json` before the run starts:
 
@@ -369,13 +390,15 @@ HOME="$PWD/.arena/credential-templates/kiro" kiro-cli login --use-device-flow
 
 For organization login, use the native `--license pro`, `--identity-provider`, and `--region` options as appropriate. Set `harnesses.kiro.home_template` to the absolute directory. The adapter invokes `kiro-cli acp` (with `--agent-engine v2` on Kiro 2.36 and later, so Kiro 3.x runs the V2 ACP engine the adapter speaks), negotiates ACP capabilities, creates or loads sessions, sends prompts, streams session updates, handles permissions, and cancels through `session/cancel`.
 
+**GitHub Copilot:** install the CLI from the npm registry (`npm install -g @github/copilot@<COPILOT_HARNESS_VERSION>`; `copilot update` or a newer npm install upgrades it in place), keep an Amazon Bedrock API key ready for `start`, and set `COPILOT_MODEL`. The adapter invokes `copilot --acp` (Agent Client Protocol) with Copilot's own provider variables, `COPILOT_AUTO_UPDATE=false` so the version stays the one installed, the clarification bridge in `--additional-mcp-config` (Copilot's ACP server refuses stdio MCP servers sent by a client) and `--allow-tool=arena`. It creates or loads sessions, sets the session mode (`COPILOT_MODE`, default `autopilot`) and effort through ACP, sends the prompt, streams session updates, handles permissions in agent mode, records each turn's token usage, and cancels through `session/cancel`. A Bedrock model ID such as `us.anthropic.claude-sonnet-5-5` or `us.openai.gpt-5.6-sol` is sent as `COPILOT_PROVIDER_WIRE_MODEL`, with Copilot's own name for it (`claude-sonnet-5-5`, `gpt-5.6-sol`) as `COPILOT_MODEL`, so Copilot shapes its requests for that model. The Copilot model list holds every Bedrock inference profile and on-demand model in `AWS_REGION` that Copilot can reach, each labelled with the API it uses.
+
 With dedicated setup, each run receives a private copy of its harness's dedicated HOME. Its session history and mutable settings are independent. On later attempts, only explicitly configured `refresh_files` are copied again, atomically and with owner-only permissions; session histories are preserved. This lets Codex/Claude pick up newly configured credentials after an authentication-blocked attempt. For an existing Kiro run, use native login with that run's private HOME if reauthentication is needed; do not overwrite its session database with a template. Do not use your entire personal HOME as a template. Coding sandboxes cannot access the host Docker socket, sibling checkouts, evaluator directories, or another harness's HOME.
 
 Native MCP servers can be configured in the dedicated HOME or under `[harnesses.NAME.mcp_servers.SERVER]`. Commands must exist in the selected runtime. For additional native tool installations, explicitly list their read-only directories in `native_read_roots`; use absolute executable paths. The project supplies repository instructions, skills, hooks and project MCP settings. Kiro's `agent` and all harnesses' `model` are optional; an omitted model uses the native default, and observed model information is recorded.
 
 ### Permission prompts (`AUTO_APPROVE`)
 
-`AUTO_APPROVE` in `deploy.properties` decides who answers the coding harnesses' own permission prompts; it fills `harnesses.<name>.auto_approve` for all three harnesses. **It is `false` by default. Set it to `true` before deploying** unless you want to approve harness actions yourself:
+`AUTO_APPROVE` in `deploy.properties` decides who answers the coding harnesses' own permission prompts; it fills `harnesses.<name>.auto_approve` for every harness. **It is `false` by default. Set it to `true` before deploying** unless you want to approve harness actions yourself:
 
 ```bash
 ./bootstrap.sh --set AUTO_APPROVE=true
@@ -388,13 +411,14 @@ The AI assistant that deploys the application asks for it together with the requ
 | Claude Code | Runs in auto mode (`permission_mode = "auto"`): its classifier allows routine actions and blocks risky ones itself, and what it still escalates comes to you as an approval card. Where auto mode is unavailable — a model without it, or settings that disable it — Claude Code runs in default (Manual) mode and its prompts are allowed. | Runs in auto mode the same way, and its escalations come to you. Where auto mode is unavailable, every prompt comes to you. |
 | Codex | Codex's auto-review agent (the app starts Codex threads with `approvalsReviewer: "auto_review"`, the desktop app's "Approve for me") answers Codex's approval requests. It fails closed: what it does not approve is denied. | Every Codex approval request comes to you (`approvalsReviewer: "user"`). |
 | Kiro | Kiro's permission prompts are allowed, each for that one call (`allow_once`). | Every Kiro permission prompt comes to you, with Kiro's own options. |
+| GitHub Copilot | In `autopilot` (`COPILOT_MODE`, the default), Copilot approves its own tool use and works until the task is done, so no prompt arrives either way. In `agent` mode its permission prompts are allowed, each for that one call (`allow_once`). | Same in `autopilot`. In `agent` mode every Copilot permission prompt comes to you, with Copilot's own options. |
 
 Either way:
 
 - Approved actions still run inside the selected runtime's sandbox (macOS Seatbelt or an AgentCore microVM) and are limited by it; see [Security considerations](#security-considerations).
 - The setting covers permission prompts only. Clarification questions, which use the clarification bridge, and the shared test review reach you as before.
 - With `false`, each prompt waits for your answer, and a run can raise many cards.
-- When Claude Code is not in auto mode, the run's activity says so. Codex threads start with `approvalPolicy: "on-request"`. Claude Code and Codex call the app's own clarification tools without an approval round.
+- When Claude Code is not in auto mode, the run's activity says so. Codex threads start with `approvalPolicy: "on-request"`. Claude Code, Codex and GitHub Copilot call the app's own clarification tools without an approval round.
 - Remote MCP tools retain their own configured authority; provision separate databases, credentials and service namespaces if they access mutable external systems.
 
 A `config.toml` that sets `auto_approve` itself (configurations created before `AUTO_APPROVE` existed set `true` for each harness) keeps that value, because a literal in `config.toml` wins. Preflight stops with exit 40 (`auto-approve-overridden`) while such a line differs from `AUTO_APPROVE`, or sets `true` while `deploy.properties` has no `AUTO_APPROVE` answer, until you choose: keep `true` with `./bootstrap.sh --set AUTO_APPROVE=true`, or delete those lines and set `AUTO_APPROVE` as you want it.
@@ -412,6 +436,7 @@ instead (the template was assembled for this purpose).
 | Claude Code | `$CLAUDE_CONFIG_DIR` or `~/.claude` | `settings.json` (model-policy keys stripped), `CLAUDE.md`, `commands/`, `rules/`, `agents/`, `skills/**` (SKILL.md under each skills dir), `output-styles/` | `.credentials.json`, `auth.json`, `.claude/todos/`, log files, `*.sqlite*`, `*.db` |
 | Codex | `$CODEX_HOME` or `~/.codex` | `config.toml`, `AGENTS.md`, `AGENTS.override.md` (when present), `prompts/`, `rules/`, `skills/` | `auth.json`, `*.sqlite*` |
 | Kiro | `~/.kiro` (config; not the data dir) | `settings/mcp.json`, `steering/`, `agents/`, `skills/`, `hooks/` (if present) | `data.sqlite3`, session logs |
+| GitHub Copilot | `$COPILOT_HOME` or `~/.copilot` | `settings.json`, `copilot-instructions.md`, `mcp-config.json`, `instructions/`, `agents/`, `skills/`, `hooks/` (if present) | `config.json` (accounts, trusted folders), `providers.json` (API keys), `session-state/`, `session-store.db`, `logs/` |
 
 **Never-copy rules** — enforced regardless of allowlist:
 
@@ -445,7 +470,7 @@ instead (the template was assembled for this purpose).
 
 The UI preselects the effective default for each slot: `overrides` on agentcore, `default` on native, or the value of `HARNESS_CONFIG_DEFAULT_CHOICE`.
 
-**Skills / SKILL.md** — Claude Code uses `SKILL.md` files in skill directories under `~/.claude/skills/`; `CLAUDE_SKILLS_DIRS` adds additional directories. Codex uses `.agents/skills/` (`SKILL.md` folders copied from `~/.agents/skills`), `prompts/`, `rules/`, and `AGENTS.md`; the legacy `~/.codex/skills` directory is also copied. Kiro uses `.kiro/skills/` (from `~/.kiro/skills`) in addition to `.kiro/agents/` and `.kiro/steering/`.
+**Skills / SKILL.md** — Claude Code uses `SKILL.md` files in skill directories under `~/.claude/skills/`; `CLAUDE_SKILLS_DIRS` adds additional directories. Codex uses `.agents/skills/` (`SKILL.md` folders copied from `~/.agents/skills`), `prompts/`, `rules/`, and `AGENTS.md`; the legacy `~/.codex/skills` directory is also copied. Kiro uses `.kiro/skills/` (from `~/.kiro/skills`) in addition to `.kiro/agents/` and `.kiro/steering/`. GitHub Copilot uses `.copilot/skills/`, `.copilot/agents/` and its personal instructions (`.copilot/copilot-instructions.md` and the `*.instructions.md` files in its `.copilot/instructions` folder); `COPILOT_STEERING_FILES` entries are copied into that folder as `<name>.instructions.md`.
 
 **S3 prefix for runs** — under `agentcore`, each turn's HOME and workspace travel through S3:
 `<AGENTCORE_TRANSFER_S3_URI>/sessions/<session-id>/<turn-key>/job.tar.gz`. When
@@ -455,6 +480,49 @@ The UI preselects the effective default for each slot: `overrides` on agentcore,
 **MCP secret detection** — `doctor` and preflight report the *names* (never the values) of
 environment-variable keys inside configured MCP servers that look like secrets (contain `TOKEN`,
 `SECRET`, `KEY`, `PASSWORD`, or `CREDENTIAL`). The check is a warning; it does not block.
+
+## Plugins
+
+A comparison can add plugins to every slot, given as git links the way you would add them in a
+coding CLI. They are fetched fresh when the comparison is created, so nothing is packaged with the
+app or goes stale between comparisons, and pinned to the commit fetched, so every slot and every
+later turn has the same files. Each harness then picks what suits the task: skills are chosen by
+their descriptions, and the prompt lists the plugins with their skills and MCP servers.
+
+List them in the **Plugins** box of a new comparison, one per line (or `;`-separated), or set the
+default list with `PLUGINS` in `deploy.properties` (comma-separated, section 2H), which the box
+starts with:
+
+```
+owner/repo                                   GitHub shorthand: every plugin the repository offers
+https://github.com/owner/repo[.git]          any https git URL; ssh (git@host:path, ssh://) too
+https://github.com/owner/repo/tree/REF/PATH  a branch, tag or commit, and a folder in it
+SOURCE#REF                                   a branch, tag or full commit of any source above
+NAME@SOURCE                                  only the plugin NAME from that source
+NAME@MARKETPLACE                             a marketplace named on another line, or one this
+                                             Mac's Claude Code knows, fetched fresh from its git
+/plugin marketplace add SOURCE               the CLI commands themselves, pasted as typed
+/plugin install NAME@MARKETPLACE             (also claude/codex/copilot plugin ...)
+```
+
+For example `openai/openai-developers-for-claude` (its skills and the OpenAI docs MCP server) or
+`https://github.com/softaworks/agent-toolkit` (dozens of plugins of skills, agents and commands);
+`codex@agent-toolkit` on a second line would take only that one. A repository may be a Claude Code
+marketplace or plugin, a Codex or GitHub Copilot plugin, or a plain folder of Agent Skills
+(`SKILL.md`). Private repositories work with the git credentials of this Mac (ssh agent or
+credential helper); a link with a token in it is refused.
+
+| Harness | Gets |
+|---|---|
+| Claude Code | each whole plugin, loaded as a plugin: skills, commands, agents, hooks and MCP servers |
+| Codex, Kiro, GitHub Copilot | each plugin's skills, in its own skills folder, and its MCP servers; a skill whose folder name is taken stays out |
+
+The run's attempt record lists what each slot got and what it did not. A plugin's MCP servers run
+where the harness runs and need its network: AgentCore runtimes have outbound internet, and native
+runs outbound HTTPS. Plugins run with the harness's own permissions, as in the CLI, so add plugins
+you trust. For Codex, Kiro and GitHub Copilot the app fills in a server's `${VAR}` settings from
+the sandbox's environment, but never with the run's forwarded credentials or AWS keys; a server
+that needs one is left out with a diagnostic. Claude Code fills in its plugins' settings itself.
 
 ## Upgrading harness images (standalone)
 
@@ -466,13 +534,15 @@ environment.
 
 | Source | How version is resolved | Approval required |
 |---|---|---|
-| `pinned` (default) | `CLAUDE_HARNESS_VERSION` / `CODEX_HARNESS_VERSION` / `KIRO_HARNESS_VERSION` in `deploy.properties` (defaults in `deploy.properties.example`) | No |
-| `installed` | `claude --version` / `codex --version` / `kiro-cli --version` | Yes — run `plan` first |
-| `latest` | npm registry / PyPI / Kiro CDN | Yes — run `plan` first |
+| `pinned` (default) | `CLAUDE_HARNESS_VERSION` / `CODEX_HARNESS_VERSION` / `KIRO_HARNESS_VERSION` / `COPILOT_HARNESS_VERSION` in `deploy.properties` (defaults in `deploy.properties.example`) | No |
+| `installed` | `claude --version` / `codex --version` / `kiro-cli --version` / `copilot --version` | Yes — run `plan` first |
+| `latest` | npm registry (Codex, GitHub Copilot) / PyPI / Kiro CDN | Yes — run `plan` first |
 
 Versions come only from `deploy.properties` (defaults and the latest releases are in
 `deploy.properties.example`). `CLAUDE_HARNESS_VERSION` is the Claude Code version; the deploy
 installs the `claude-agent-sdk` release that bundles it (looked up on PyPI, cached in `DATA_DIR`).
+`COPILOT_HARNESS_VERSION` is the GitHub Copilot CLI version; the deploy downloads `@github/copilot-linux-arm64@<version>`
+from the npm registry (or `COPILOT_DOWNLOAD_URL`) and keeps its `copilot` binary.
 `installed` and `latest` apply only while a harness's version line is unset. Upgrade or roll back
 in place by changing the version and redeploying (`./bootstrap.sh --deploy`); until then preflight
 reports the change with exit 41.
@@ -481,7 +551,7 @@ reports the change with exit 41.
 
 ```bash
 bash deploy/agentcore-deploy.sh plan                      # show resolved versions and approval tokens
-bash deploy/agentcore-deploy.sh deploy                    # deploy all three harnesses (pinned — no approval)
+bash deploy/agentcore-deploy.sh deploy                    # deploy all four harnesses (pinned — no approval)
 bash deploy/agentcore-deploy.sh deploy --approve TOKEN    # non-pinned versions need the approval token
 bash deploy/agentcore-deploy.sh deploy --harness claude   # single harness
 bash deploy/agentcore-deploy.sh deploy --no-rebuild       # re-register without rebuilding the bundle
@@ -512,7 +582,8 @@ bash deploy/agentcore-deploy.sh deploy --approve TOKEN
 ### Integrity checks
 
 Downloads are verified against their expected digest (SHA-256 for PyPI wheels, SHA-512 for npm
-packages). Kiro CDN downloads use trust-on-first-use: the digest is recorded on first download
+packages, including GitHub Copilot's, against the registry's published `dist.integrity`). Kiro CDN
+downloads and a custom `COPILOT_DOWNLOAD_URL` use trust-on-first-use: the digest is recorded on first download
 and verified on subsequent fetches. Only URLs from `HARNESS_TRUSTED_SOURCES` are allowed.
 
 ### Lock file
@@ -538,7 +609,7 @@ The API and worker do not need to be restarted after a harness image update.
 
 Setting `RUNTIME = agentcore` in `deploy.properties` moves harness process execution out of the macOS Seatbelt sandbox and into Amazon Bedrock AgentCore Runtime Firecracker microVMs in AWS. Everything visible to users — the web UI, the CLI, the clarification flow, the comparison table, artifact exports, and independent evaluation — stays unchanged. The only thing that moves is where the harness process runs.
 
-One AgentCore runtime resource is created per harness (claude, codex, kiro). They run in the region and account configured under `[agentcore]`.
+One AgentCore runtime resource is created per harness (claude, codex, kiro, copilot). They run in the region and account configured under `[agentcore]`.
 
 ### Deployment
 
@@ -550,6 +621,7 @@ The provisioner builds a per-harness `deployment_package.zip` using S3 direct co
 - Vendored Python wheels for `boto3` and `mcp` at the versions in `requirements.lock` (and, for the claude harness, the `claude-agent-sdk` release that bundles `CLAUDE_HARNESS_VERSION`), compiled for `aarch64-manylinux2014` Python 3.12 using `uv pip install --python-platform aarch64-manylinux2014 --only-binary=:all:`.
 - For **claude**: the `claude-agent-sdk` wheel ships `claude_agent_sdk/_bundled/claude`; the bundle carries the whole wheel.
 - For **codex**: `npm pack @openai/codex@<CODEX_HARNESS_VERSION>-linux-arm64` produces a tarball containing `package/vendor/aarch64-unknown-linux-musl/`; the provisioner extracts that vendor tree into the zip.
+- For **copilot**: the deploy downloads `@github/copilot-linux-arm64@<COPILOT_HARNESS_VERSION>` from the npm registry (`registry.npmjs.org`, in `HARNESS_TRUSTED_SOURCES`), verifies it against the registry's published sha512, and keeps `package/copilot` — a self-contained aarch64 glibc binary (about 217 MB) — and its licences under `tools/copilot/`. The microVM links it onto `PATH`; it is staged in S3 like Kiro's when the bundle would exceed the ceilings.
 - For **kiro**: the Kiro CDN download is 596 MB; only the `kirocli/bin/kiro-cli*` entries are needed. The provisioner downloads the CDN zip, extracts those binaries, then measures zipped and unzipped sizes against 80% of the hard 250 MB / 750 MB AgentCore ceilings. When the binaries fit, they are vendored into the zip. When they do not, the provisioner stages them as a gzip tarball at `tools/kiro-<version>.tar.gz` under the S3 prefix and the in-VM supervisor fetches and caches them on first use in the session. The log records which path was chosen.
 
 In practice, at the default versions in `deploy.properties.example`, claude and codex are vendored and Kiro is staged. Measured: claude 255 MB unzipped / 115 MB zipped, codex 331 MB / 137 MB, and Kiro 1011 MB / 592 MB — well past the ceiling, because `kiro-cli-chat` alone is 828 MB. Staging reduces the Kiro bundle to 48 MB / 24 MB and moves 567 MB into S3, which the supervisor caches at `<cache_root>/tools/kiro-<version>/`. Cache roots are tried best-first — the sessionStorage mount at `/mnt/workspace/mchc-cache/` (durable across a cold microVM), then the job tree, then `/tmp` — and a root is skipped unless it has 2 GB free, because Kiro unpacks to about 1 GB and the current mount is only 1.07 GB in total. Choosing a root that cannot hold the tree fills it mid-extract and the harness starts with no CLI at all (`[Errno 2] No such file or directory: 'kiro-cli'`); a failed extract is deleted rather than left to look like a usable cache, and the next root is tried. In practice today that means Kiro caches on the overlay and the mount is skipped with a logged note. The first Kiro turn after a cache reset pays a one-time download.
@@ -591,7 +663,7 @@ AGENTCORE_TRANSFER_S3_URI = s3://${S3_BUCKET}/code/ai-coding-assistant-agcore-ru
 
 Each session runs on Amazon Linux 2023 (kernel 6.1 aarch64), 2 vCPU, 8 GB RAM. `git`, `curl`, `tar`, `gzip`, `unzip`, `zip`, `bash`, `openssl`, and `python3 3.12` are present. `node` and `npm` are absent; every harness CLI is a self-contained binary.
 
-Commands run as the unprivileged `agentcore-runtime-user` (uid 991) with `HOME=/home/agentcore-runtime-user` and `cwd=/var/task`. The image roots are root-owned and mode 0755, so `/`, `/opt`, `/mnt`, and `/var/task` are **read-only to the job**. Only `/tmp`, `/var/tmp`, the runtime user's own HOME, and the mounts are writable. `multi-coding-harness-compare agentcore-probe` reports this per deployed runtime; run it after every `agentcore-deploy`, because a redeploy can change the command user underneath a configuration that worked. An unwritable `job_root` fails at `mkdir` seconds into every run, in all three harnesses at once, and surfaces only as `Native process exited 1 without a completed turn`.
+Commands run as the unprivileged `agentcore-runtime-user` (uid 991) with `HOME=/home/agentcore-runtime-user` and `cwd=/var/task`. The image roots are root-owned and mode 0755, so `/`, `/opt`, `/mnt`, and `/var/task` are **read-only to the job**. Only `/tmp`, `/var/tmp`, the runtime user's own HOME, and the mounts are writable. `multi-coding-harness-compare agentcore-probe` reports this per deployed runtime; run it after every `agentcore-deploy`, because a redeploy can change the command user underneath a configuration that worked. An unwritable `job_root` fails at `mkdir` seconds into every run, in every harness at once, and surfaces only as `Native process exited 1 without a completed turn`.
 
 Everything — workspace, bridge, tmp, and the harness HOME — lives on the **writable overlay** (10.4 GB total) under `/var/tmp/mchc/<run_id>/`. `/var/tmp` rather than `/tmp` because Codex inspects its own HOME and declines part of its setup when it looks temporary: with `CODEX_HOME` under `/tmp` every start logs `WARNING: proceeding, even though we could not create PATH aliases: Refusing to create helper binaries under temporary dir "/tmp"`. The same probe under `/var/tmp` does not, at no cost in startup latency.
 
@@ -612,6 +684,7 @@ No long-lived provider keys are forwarded to the microVM:
 - **claude**: `CLAUDE_CODE_USE_BEDROCK=1` is set and the execution role provides Bedrock access, so no template is needed. `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN` are never forwarded.
 - **codex**: `MCHC_CODEX_REGION` routes model calls to the configured region, but Codex still needs a provider configuration that selects the Bedrock provider — without one it falls back to OpenAI auth and the turn fails with "Codex authentication unavailable". That configuration must **omit** the `profile` key: there is no `~/.aws/credentials` in the microVM, so the AWS SDK has to fall back to the default chain and pick up the execution role. Without `CODEX_HOME_TEMPLATE`, the workstation's own `~/.codex/config.toml` is copied in and must meet both conditions; otherwise preflight's `codex-provider-config` fix writes a dedicated template under `.arena/credential-templates/codex/` (the data directory is not tracked) and sets `CODEX_HOME_TEMPLATE` to it. `examples/credential-templates/codex/.codex/config.toml` is a commented example of the same settings; replace its `YOUR_AWS_REGION` before use. Whatever `model_provider` you set there must match `MCHC_CODEX_PROVIDER`, because `codex_command()` injects its region override at `model_providers.<provider>.aws.region` and an override naming the wrong provider silently applies to nothing.
 - **kiro**: Kiro has no execution-role path on this backend either; it authenticates with its own login, copied into each run's HOME (`--kiro-auth=copy-host-login`) or kept in a dedicated `KIRO_HOME_TEMPLATE` (`--kiro-auth=login-in-home`). Only the region is injected.
+- **copilot**: GitHub Copilot cannot use the execution role: its Bedrock provider takes an Amazon Bedrock API key. The job description carries only Copilot's non-secret provider variables (`COPILOT_PROVIDER_TYPE`, `COPILOT_PROVIDER_WIRE_API`, `COPILOT_PROVIDER_BASE_URL`, the model). The key `start` was given travels in the per-turn `secrets/` object — the same SSE-S3/SSE-KMS object as login files, deleted after the turn — and the in-VM supervisor hands it to the harness process's environment only, never to a file, the job tarball or a command string.
 
 Codex reaches OpenAI models through the OpenAI **Responses API on the `bedrock-runtime` endpoint** (`https://bedrock-runtime.<region>.amazonaws.com/openai/v1/responses`), which AWS recommends over the older `bedrock-mantle` compatibility endpoint. Four details are easy to get wrong. The provider id in the template selects the endpoint: `amazon-bedrock-runtime` targets bedrock-runtime, while `amazon-bedrock` targets bedrock-mantle. And bedrock-runtime rejects bare model ids with "on-demand throughput isn't supported", so the model must be an inference profile — `us.openai.gpt-5.6-sol`, not `openai.gpt-5.6-sol`. Additionally, `wire_api = "responses"` must be set so Codex uses the Responses API rather than Chat Completions on this endpoint; and `namespace_tools = false` is required. The preflight `codex-provider-config` fix and `examples/credential-templates/codex/.codex/config.toml` both include all four settings; a manually constructed template must as well. Because that endpoint signs as `bedrock`, the existing `bedrock:InvokeModel` grant covers it and no `bedrock-mantle` permission is needed; the role deliberately omits one so nothing can quietly fall back to mantle.
 
@@ -632,7 +705,8 @@ Independent evaluation always runs locally in the macOS credential-free sandbox,
 ### Honest limits
 
 - A remote turn's wall-clock time is bounded by `command_timeout`: AWS caps `InvokeAgentRuntimeCommand` at 3600 s, which is the default, and a lower `command_timeout` in `[agentcore]` lowers it. It is the only time limit left on a coding or test turn. That clock runs while the harness is paused waiting for a human answer, because the AgentCore session has no way to distinguish application-level pausing from idle time.
-- Codex requires a dedicated HOME template declaring the Bedrock provider (see "Identity and credential handling"). Claude and Kiro need no template on this backend.
+- Codex requires a dedicated HOME template declaring the Bedrock provider (see "Identity and credential handling"). Claude, Kiro and GitHub Copilot need no template on this backend.
+- GitHub Copilot needs the Amazon Bedrock API key typed at `start`; a worker started without one fails Copilot slots with a message saying how to provide it.
 - `inherit_host_setup` is a native-only feature; it reads existing macOS CLI configuration and cannot be used with the AgentCore backend.
 - Model discovery (`multi-coding-harness-compare doctor`, the model dropdowns) pays a cold-start penalty on first use when the microVM needs activation.
 - The deployment package size ceilings (250 MB zipped / 750 MB unzipped) constrain what can be vendored. Large tools are staged separately and fetched on demand inside the microVM.
@@ -642,7 +716,7 @@ Independent evaluation always runs locally in the macOS credential-free sandbox,
 `deploy/agentcore-cleanup.sh` (equivalently: `python -m harness_image cleanup`) removes everything that `agentcore-deploy` created, driven by `deploy.properties`:
 
 **What is deleted:**
-- The three AgentCore runtimes (`<prefix>_claude`, `<prefix>_codex`, `<prefix>_kiro`), any custom runtime endpoints (AgentCore removes each runtime's `DEFAULT` endpoint with it), and the workload identities auto-created alongside them.
+- The four AgentCore runtimes (`<prefix>_claude`, `<prefix>_codex`, `<prefix>_kiro`, `<prefix>_copilot`), any custom runtime endpoints (AgentCore removes each runtime's `DEFAULT` endpoint with it), and the workload identities auto-created alongside them.
 - CloudWatch log groups under `/aws/bedrock-agentcore/runtimes/<runtime-id>` for each deleted runtime (pass `--keep-logs` to retain them).
 - Versioned S3 objects under `AGENTCORE_TRANSFER_S3_URI` prefix. In shared isolation, the entire prefix is cleared; in per-user isolation, only the `<prefix>/<namespace>/` sub-prefix is cleared and the shared `bundles/` and `tools/` objects are kept.
 - The IAM inline policy (`AGENTCORE_INLINE_POLICY_NAME`) and role (`AGENTCORE_EXECUTION_ROLE_NAME`), provided the role's `Application` tag matches `AGENTCORE_APPLICATION_TAG` and its trust policy allows `bedrock-agentcore.amazonaws.com`, and only if no other inline or attached managed policies remain on the role. Skipped entirely when `AGENTCORE_EXECUTION_ROLE_ARN` is set (externally managed role).
@@ -677,9 +751,13 @@ The deployer needs the actions in [`docs/iam/deployer-policy.json`](docs/iam/dep
 
 Every submission atomically publishes all three run records with its comparison, then creates three independently scheduled adapter tasks before any result is awaited. A worker cannot observe a partially created cohort. Each receives an identical copied baseline.
 
-The native backend denies access by default. Each process and its descendants can read only system/runtime files, explicitly configured tool and authentication roots, and that run's workspace and mailbox. Each run has private CLI state, a temporary directory, database path, and eight distinct TCP loopback ports (`PORT` and `ARENA_PORTS`). Coding processes may use HTTP(S) and DNS; they cannot bind or connect to competitors' assigned ports. Unix sockets must be inside their writable directories. Native session files remain private; a Linux Kiro HOME is migrated once to that run's macOS HOME layout.
+The native backend denies access by default. Each process and its descendants can read only system/runtime files, explicitly configured tool and authentication roots, and that run's workspace and mailbox. Each run has private CLI state, a temporary directory, database path, and eight distinct TCP loopback ports from `loopback_ports` (8000-9000 by default) in `ARENA_PORTS`. Coding processes may use HTTP(S) and DNS; they cannot bind or connect to competitors' ports. No `PORT` is set: an app that reads it would move off the port its own tests expect.
+
+Independent checks get the loopback a test run gets on a developer's Mac, within `loopback_ports` (`arena/loopback.py`), and up to `check_parallelism` of them (config.toml, 5 by default) run at once on this Mac, across every harness, comparison and installation. Each running check has fresh project files in its own copy of the prepared checkout (an APFS clone) and its own block of the range, so checks side by side share no files but HOME and can neither collide on a port nor reach each other's servers. A round makes at most `check_parallelism` copies, one at a time and only when none is free; each makes its uv environments once, offline (a copied `.venv` still points at the original), and keeps them for its later checks, so a check that installs into its environment can affect a later check in the same copy. Ports something on this Mac already listens on (this application, a local database) are left out, so no check can take or reach them. A check that fails or times out beside others runs again alone, with the whole range and the Mac to itself, and that run is its result: a server on a spec's fixed port (8000, 8001, 8080) outside the check's block, or a test that is slow under load, is graded as if every check ran on its own. Waiting checks are served in the order they asked; `check_parallelism = 1` runs every check alone. Python and Node processes of a check load a small hook: port 0 gets a free port from the lane (macOS would hand out one far outside it), and a server asked to listen on every interface listens on loopback, so no test server is reachable from the network. `ARENA_PORTS` lists eight free ports; `PORT` is set only for a check command that uses `$PORT`. Unix sockets must be inside their writable directories. Native session files remain private; a Linux Kiro HOME is migrated once to that run's macOS HOME layout.
 
 Native `python` and `python3` commands use the application’s pinned virtual environment. Independent checks always have a credential-free private HOME. Snapshots exclude dependency caches such as `.venv`, `.pydeps`, and `node_modules`, plus Python virtual environments identified by `pyvenv.cfg` and activation scripts regardless of their folder name. The original environment stays in the native workspace; requirements and setup scripts remain in the published code. External source symlinks remain rejected. Dependencies needed for independent checks must be available in the configured verification runtime.
+
+Projects install the way a workstation would install them, so their checks run offline (`arena/check_packages.py`). Before the checks, each uv project (`uv.lock`, or `pyproject.toml` when a check runs `uv`) and npm project (`package-lock.json`, or `package.json` when a check runs `npm`/`npx`) runs its own `uv sync` or `npm ci` once, in a scratch copy, inside the same Seatbelt sandbox with network but with no credentials, none of this Mac's files and no acceptance tests. Install scripts run there, and a Python version the project needs is downloaded there. What the install leaves in the checks' private HOME (package caches, that Python, browsers and build headers fetched by install scripts) is then installed into the checkout itself by the same command, with the network off. The checkout so has the `.venv` or `node_modules` of a workstation that installed the project once, and a check may use `uv run --no-sync`, `.venv/bin/pytest`, `npm test` or `npx` as well as `uv run`, `uv sync`, `uvx` or `npm ci`. `uv`, `uvx` and `npx` from this Mac are on the checks' PATH. Folders above an evaluation look clean, as around a fresh clone: their `pyproject.toml`, `uv.toml`, `.python-version`, `package.json`, `.npmrc` and `.git` are hidden, and a `uv.toml` at the evaluation root ends uv's search for settings, so neither the application's project, settings nor repository applies to a candidate. Each install is recorded under `package_preparation` in the check environment, its install into the checkout under `checkout`. A check that fails for want of packages this Mac could not provide (a tool it lacks, no network while installing, an install that works online but not offline) is an environment gap and is not scored; one whose install failed on the project's own terms (a lockfile that does not resolve, a package that does not build) stays a failure, with the install's reason at the end of its log. Another package manager is one entry in `HANDLERS`.
 
 The native worker samples RSS and descendant counts once per second and terminates runs exceeding `memory` or `pids`. `config.example.toml` sets `memory = "2g"` per harness process tree, including CLI, plugin and MCP helper processes. This is an upper limit, not reserved memory; the three concurrent harnesses have separate limits. These are sampled limits, not VM-style hard quotas, and there is no CPU quota. Active-time deadlines still apply, and waiting processes are suspended. Process cleanup tracks descendants and verifies process start times before signalling them. Seatbelt is a local OS sandbox, not a separate kernel or UID. These differences are recorded in runtime reports. One comparison executes at a time by default to reduce memory, with its three harnesses still concurrent. Once all implementations are saved and a comparison is only waiting for test approval, feedback, or a test-stage retry, it releases its execution slot so later comparisons can start. Approval or feedback queues it again under the same concurrency limit; saved code is reused.
 
@@ -729,7 +807,7 @@ After approval, each harness runs a **test stage** in its own resumed session ag
 
 **Command confinement (stricter):** A check's command must not invoke a workspace file that is not listed in `test_files`. Path-prefixed arguments (relative paths with separators, `./x`, `/workspace/x`) that resolve inside the workspace must be listed; otherwise a validation error names the path. Bare-name interpreter invocations — `python main.py`, `python3 main.py`, `bash run.sh`, `sh run.sh`, `node x.js` — are also validation errors when the named file exists in the workspace but is not listed in `test_files`. `python -m module` / `python3 -m module` invocations where the module name resolves to a workspace file or package (a `.py` file or a directory with `__main__.py`) are validation errors unless the file is listed. Known test runners (pytest, unittest, nose2, doctest, coverage running a runner) are always allowed. Build tools (make, npm/pnpm/yarn run or test, tox, nox) are allowed only when the tool's defining file (Makefile, package.json, tox.ini, noxfile.py) is listed in `test_files`; otherwise a validation error names the file.
 
-The test stage has no time limit, and neither has development: a harness works until it finishes, until its repair and fix rounds (`test_fix_rounds`) are used, or until you cancel; on AgentCore a single turn still ends at AWS's 3600-second command limit. Active time is still measured and shown as time spent. While the stage runs, the slot's panel shows live progress: the round and turn (write, repair or fix), then the app's verification check by check (`test_progress` events). Older configurations that still set `active_seconds` or `test_active_seconds` load unchanged; the values are ignored.
+The test stage has no time limit, and neither has development: a harness works until it finishes, until its repair and fix rounds (`test_fix_rounds`, 5 by default and at most) are used, or until you cancel; on AgentCore a single turn still ends at AWS's 3600-second command limit. Fix rounds also stop as soon as another fix turn cannot change the result, and the code from that round is scored: when every scored check still failing is one no implementation change can alter (an evaluation environment error, or an operation the sandbox refuses inside a locked test, such as binding a port it does not assign), the stop reason is `unchangeable_failures`; when a round fails on exactly the same checks, the same way, as the round before, it is `no_progress`. Active time is still measured and shown as time spent. While the stage runs, the slot's panel shows live progress: the round and turn (write, repair or fix), then the app's verification check by check (`test_progress` events). Older configurations that still set `active_seconds` or `test_active_seconds` load unchanged; the values are ignored.
 
 When the test stage stops early — all fix rounds used, harness failed to write a valid manifest, or the harness turn itself failed — a structured `stop_reason` is stored and displayed in the harness panel as the failure reason: for example, "All 2 fix rounds were used; 2 scored check(s) still failed: S3-1, S5-1. Scored the code from round 1." When no manifest was ever accepted (not written, or still invalid after all repair turns), Accuracy and Tests are 0 for that harness. When the stage stopped after the first successful verification, the last completed round is scored with rated scores. An infrastructure failure (sandbox error or AgentCore runtime error not caused by the harness) during a fix turn **after the lock exists** also scores the last completed round with rated scores; the stop reason code is `infrastructure_error` to identify the honest cause, and the run is **not** `evaluated_incomplete`. The `evaluated_incomplete` outcome applies only when no manifest was ever accepted and infrastructure prevented the stage.
 
@@ -837,7 +915,9 @@ Candidate-authored tests can run as `scored: false, mandatory: false` supplement
 
 The Bedrock judge receives task requirements, candidate code/diff and selected test outcomes. Host paths, runtime metadata, native logs and credentials are excluded from its request. The report records its exact request hash. A recorded judge response can be reused internally only when its request hash and model match; this recovery path never accepts candidate-supplied scores. `multi-coding-harness-compare reevaluate COMPARISON_ID --spec-version 1` evaluates archived version-1 artifacts without assigning their scores to a later revision. The review dialog also exposes these version-specific actions.
 
-Judge scoring allows `judge_seconds` per attempt (300 seconds by default), with at most `judge_max_attempts` attempts (`config.example.toml` sets two: the initial attempt plus one retry; the built-in default is three; configurable from one to three). Timeouts and transient provider/network failures retry automatically with exponential backoff plus jitter (2–4 seconds, then 4–8 seconds), using the same selected model and saved evidence. Empty, malformed, out-of-range, non-finite, or uncited assessments also retry, with specific correction feedback and the allowed candidate paths. A model call is reported successful only after its response passes validation. Rejected responses, validation reasons, retry delays, and per-attempt request hashes are retained in the judge report. Authentication and invalid-request errors stop immediately. Bedrock connection/read timeouts are explicitly bounded; scoring never restarts a coding harness or its tests. Attempt progress appears in the harness activity, and durations/outcomes are retained in the judge report. The judge can use Strands' `EvaluationOutput` response-formatting tool, but has no executable tools. `judge_seconds` bounds judge attempts only; the planner is not time-bounded.
+Judge scoring allows `judge_seconds` per attempt (300 seconds by default), with at most `judge_max_attempts` attempts (`config.example.toml` sets two: the initial attempt plus one retry; the built-in default is three; configurable from one to three). Timeouts and transient provider/network failures retry automatically with full-jitter exponential backoff, using the same selected model and saved evidence. Empty, malformed, out-of-range, non-finite, or uncited assessments also retry, with specific correction feedback and the allowed candidate paths. A model call is reported successful only after its response passes validation. Rejected responses, validation reasons, retry delays, and per-attempt request hashes are retained in the judge report. Authentication and invalid-request errors stop immediately. Bedrock connection/read timeouts are explicitly bounded; scoring never restarts a coding harness or its tests. Attempt progress appears in the harness activity, and durations/outcomes are retained in the judge report. The judge can use Strands' `EvaluationOutput` response-formatting tool, but has no executable tools. `judge_seconds` bounds judge attempts only; the planner is not time-bounded.
+
+Bedrock inference retries apply to every application-side model call (judge, planner, status explanations, test-review agent) and are configured with three settings: `bedrock_retry_attempts` (total attempts including the first; default 6; range 1–12), `bedrock_retry_base_seconds` (base delay seconds, ceiling for the first retry; default 4.0; range 0–60), and `bedrock_retry_max_seconds` (hard cap on the delay ceiling; default 120.0; range 0–600). The delay formula is full-jitter: each wait is sampled uniformly from `[0, min(max, base × 2^n)]` where `n` is the 0-based retry attempt. Boto-level retries are disabled on inference clients so this is the only retry layer. Retryable errors include throttling, service unavailable, internal server errors, connection errors, and HTTP 429/500/502/503/504; authentication, validation, resource-not-found, context-window overflow, and read-timeout errors stop immediately (callers own per-attempt time limits). The `bedrock_retry_base_seconds` value must not exceed `bedrock_retry_max_seconds`.
 
 Judge explanations may cite a full candidate-relative path or a filename that uniquely identifies one saved candidate file. Resolved paths are recorded as relevance `evidence_files`; ambiguous filenames and references to files outside the candidate cannot satisfy this evidence check.
 

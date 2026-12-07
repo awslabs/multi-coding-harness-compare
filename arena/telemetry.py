@@ -43,6 +43,16 @@ def usage_summary(records: list[dict], harness: str | None = None) -> dict:
                 ("reasoning", "reasoningOutputTokens"), ("total", "totalTokens")):
                 add(key, r.get(native))
             measured = True
+        elif item["source"].startswith("copilot"):
+            # One record per prompt turn. inputTokens already include the cached reads
+            # and writes, and totalTokens is input plus output, so nothing is added twice.
+            if not r.get("totalTokens"):
+                continue
+            for key, native in (("input", "inputTokens"), ("output", "outputTokens"),
+                ("cache_read", "cachedReadTokens"), ("cache_write", "cachedWriteTokens"),
+                ("reasoning", "thoughtTokens"), ("total", "totalTokens")):
+                add(key, r.get(native))
+            measured = True
         elif item["source"].startswith("claude"):
             whole_tree = item["source"].endswith(".model_usage")
             buckets = r.values() if whole_tree else [r]
@@ -95,6 +105,6 @@ def usage_summary(records: list[dict], harness: str | None = None) -> dict:
         } if harness == "kiro" else None,
         "included": "Native measured clarification, coding, debugging, validation and resumed-turn aggregates.",
         "exclusions": sorted(exclusions),
-        "normalization": "Codex total is native (cache/reasoning not added). Claude whole-turn model_usage is preferred, with top-level usage as fallback; input/output and disjoint cache buckets are summed once. Unreported fields remain null.",
+        "normalization": "Codex total is native (cache/reasoning not added). GitHub Copilot's per-turn totals are summed as reported (its input includes cached tokens). Claude whole-turn model_usage is preferred, with top-level usage as fallback; input/output and disjoint cache buckets are summed once. Unreported fields remain null.",
         "raw_records": raw,
     }
