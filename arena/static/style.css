@@ -121,3 +121,5 @@ td .evaluation-scope-note{margin-top:5px;max-width:180px;font-size:10px}
 .plugins-summary{color:var(--muted);font-size:12px}
 .plugins-list{margin:8px 0 4px;padding-left:18px;list-style:disc}
 .plugins-list li{margin:4px 0;color:#aebcce}
+.e2e-badge{font-size:9px;padding:2px 7px;margin-left:6px;border:1px solid #365b48;border-radius:20px;color:var(--green);white-space:nowrap}
+.browser-consent{display:block;margin:12px 0;color:var(--muted);font-size:12px}.browser-consent input{margin-right:6px}

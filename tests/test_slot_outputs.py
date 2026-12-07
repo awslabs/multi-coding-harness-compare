@@ -185,3 +185,26 @@ def test_which_markers_mark_generated_output(tmp_path, name, fields, owned):
     (directory / OUTPUT_MARKER).write_text(json.dumps(
         {"owner": "Multi Coding-Harness Compare", "version": 1, "harness": "codex", **fields}))
     assert (output_marker(directory) is not None) is owned
+
+
+def test_the_tested_code_replaces_the_developed_code_and_keeps_it_in_history(worker, project):
+    """Fix turns change the implementation after it is first published; the folder gets that code."""
+    comparison = worker.service.create("Build a CLI", repository=str(project), participants=SLOTS[:1])
+    run = _slots(worker, comparison)[0]
+    _publish(worker, run, "# developed\n")
+    developed = worker.store.get("run", run["id"])["artifacts"]
+    tested = worker.run_root(run) / "artifacts" / uid()
+    tested.mkdir(parents=True)
+    (tested / "main.py").write_text("# fixed in the test stage\n")
+    worker.store.update("run", run["id"], artifacts={**developed, "test_snapshot": str(tested),
+                                                     "test_snapshot_sha256": tree_hash(tested)})
+    output = worker.service.publish_run_output(run["id"])
+    assert (project / "codex" / "main.py").read_text() == "# fixed in the test stage\n"
+    assert (output["status"], output["tested"], output["snapshot"]) == ("published", True, str(tested))
+    assert output_marker(project / "codex")["tested"] is True
+    assert _history(project, "codex")[run["id"], "published"] == "# developed\n"
+    assert _statuses(worker, comparison) == ["published"]
+    # Publishing the same tested code again keeps the folder, and any edits made to it.
+    (project / "codex" / "main.py").write_text("# edited by the user\n")
+    worker.service.publish_run_output(run["id"])
+    assert (project / "codex" / "main.py").read_text() == "# edited by the user\n"

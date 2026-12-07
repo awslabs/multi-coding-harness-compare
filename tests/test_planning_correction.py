@@ -23,7 +23,7 @@ from arena.config import Config
 from arena.constructor_observation import observe_constructors
 from arena.evaluation import Check, Criterion, Plan, judge_model, plan_quality_issues, prepare_plan
 from arena.planning_support import OBSERVER_FILENAME, with_constructor_observer
-from arena.test_review import TestProposal, TestScenario, propose_tests
+from arena.test_review import ComprehensiveTestProposal, TestProposal, TestScenario, propose_tests
 
 
 OPUS = "us.anthropic.claude-opus-5"
@@ -246,7 +246,8 @@ class PlannerProvenanceTests(unittest.IsolatedAsyncioTestCase):
             cfg = Config(data_dir=str(root / "data"), planning_model=OPUS, planning_effort="max")
             proposal = TestProposal(summary="Behavior", test_cases=[TestScenario(
                 id="behavior", title="Behavior", steps=["Exercise entry point"],
-                expected_result="Required output", test_data="Controlled input")])
+                expected_result="Required output", test_data="Controlled input",
+                end_to_end=True)])
             plan = Plan(criteria=[Criterion(id="behavior", requirement="Behavior", check_ids=["run"])],
                         checks=[Check(id="run", group="acceptance", command="python check.py")])
             prompts = []
@@ -254,7 +255,10 @@ class PlannerProvenanceTests(unittest.IsolatedAsyncioTestCase):
                 def __init__(self, **kwargs):
                     prompts.append(kwargs["system_prompt"])
                 async def invoke_async(self, prompt, structured_output_model):
-                    result = proposal if structured_output_model is TestProposal else plan
+                    # Match any TestProposal subclass (FocusedTestProposal /
+                    # ComprehensiveTestProposal are both used as proposal_type).
+                    result = proposal if (isinstance(structured_output_model, type)
+                                          and issubclass(structured_output_model, TestProposal)) else plan
                     return SimpleNamespace(structured_output=result, metrics=SimpleNamespace(
                         get_summary=lambda: {"accumulated_usage": {}}))
             with patch("strands.Agent", FakeAgent), patch("arena.evaluation.judge_model",

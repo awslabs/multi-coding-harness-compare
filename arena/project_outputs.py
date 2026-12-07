@@ -121,13 +121,21 @@ def prepare_outputs(project: Path, comparison: dict, runs: list[dict]) -> dict:
 
 
 def publish_output(project: Path, comparison: dict, run: dict) -> dict:
-    """Publish a complete copy; failed exports never mutate the candidate snapshot."""
+    """Publish a complete copy; failed exports never mutate the candidate snapshot.
+
+    The copy is the code that was evaluated: the tested snapshot once the test stage has saved
+    one, since its fix turns may have changed the implementation (a dependency pin that makes
+    the app start on this Mac, say), else the development snapshot. A folder it replaces is
+    kept in the project's .mchc/history.
+    """
     artifacts = run["artifacts"]
+    tested = bool(artifacts.get("test_snapshot") and artifacts.get("test_snapshot_sha256"))
+    snapshot = artifacts["test_snapshot"] if tested else artifacts["snapshot"]
     # The folder reserved for this run; runs reserved before comparison slots used the harness name.
     folder = (run.get("project_output") or {}).get("folder", run["harness"])
     record = _record(comparison, run, folder, status="published", published_at=now(),
-                     snapshot=artifacts["snapshot"], sha256=artifacts["sha256"],
-                     partial=bool(artifacts.get("partial")))
+                     snapshot=snapshot, sha256=artifacts["test_snapshot_sha256"] if tested else artifacts["sha256"],
+                     partial=bool(artifacts.get("partial")), tested=tested)
     project = project.resolve(strict=True)
     destination = project / folder
     with _project_lock(project) as metadata:
@@ -139,7 +147,7 @@ def publish_output(project: Path, comparison: dict, run: dict) -> dict:
                 and existing.get("snapshot") == record["snapshot"]):
             # Preserve any edits the user made after this snapshot was published.
             return {**existing, "path": str(destination)}
-        return _replace(project, metadata, record, Path(artifacts["snapshot"]))
+        return _replace(project, metadata, record, Path(snapshot))
 
 
 def output_status(output: dict) -> dict:

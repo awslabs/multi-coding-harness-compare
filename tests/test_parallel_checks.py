@@ -36,7 +36,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.calls = []
 
     async def run_plan(self, commands, parallelism):
-        async def execute(name, execution, acceptance, regression, command, cancellation=None, *, lane=None, root=None):
+        async def execute(name, execution, acceptance, regression, command, cancellation=None, *, lane=None, root=None, uv_python=None, browser=None):
             if name.startswith("arena-prepare-"):
                 return 0, "tools ready", ""
             self.running += 1
@@ -90,7 +90,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         (project / "uv.lock").write_text("version = 1\n")
         made = []
 
-        async def install(name, root, tree, project, command, seconds, cancellation=None, online=True, private=None):
+        async def install(name, root, tree, project, command, seconds, cancellation=None, online=True, private=None, uv_python=None):
             made.append((tree.parent.name, online))
             if not online:  # an environment that knows where it was made, as a real .venv does
                 (project / ".venv").mkdir(parents=True, exist_ok=True)
@@ -109,6 +109,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
                 patch("arena.native_sandbox.Native.execute_check", side_effect=execute), \
                 patch("arena.native_sandbox.Native.prepare_project", new=AsyncMock(side_effect=install)), \
                 patch("arena.check_packages.shutil.which", return_value="/usr/bin/true"), \
+                patch("arena.developer_python.discover", return_value={"status": "unavailable", "reason": "mocked"}), \
                 patch("arena.check_python.prepare_check_python", new=AsyncMock(return_value={})):
             result = await CandidateTestRunner(config).run(
                 self.root / "snapshot", plan([(f"c{n}", "echo") for n in range(6)]), self.root / "evidence")

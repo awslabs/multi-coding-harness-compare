@@ -267,7 +267,7 @@ class CopilotAdapter:
         try:
             result = await self.rpc.call("initialize", {
                 "protocolVersion": 1, "clientCapabilities": {},
-                "clientInfo": {"name": "mchc", "version": "1.5.0"}}, setup_seconds)
+                "clientInfo": {"name": "mchc", "version": "1.6.0"}}, setup_seconds)
             emit("capabilities", result)
             params = {"cwd": self.turn.get("workspace", "/workspace"), "mcpServers": []}
             session = None

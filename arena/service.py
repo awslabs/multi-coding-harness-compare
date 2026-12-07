@@ -572,8 +572,12 @@ class Service:
         return q
 
     def review_tests(self, comparison_id: str, review_id: str, *, feedback=None, answers=None,
-                     test_coverage: TestCoverage | None = None):
-        """Approval is explicit, version-bound and independent of coding approvals."""
+                     test_coverage: TestCoverage | None = None, browser_checks: bool = False):
+        """Approval is explicit, version-bound and independent of coding approvals.
+
+        browser_checks is the human's consent, given with the approval, to download a headless
+        browser to this Mac for these tests' checks (arena/browser.py); it belongs to that approval.
+        """
         if test_coverage is not None:
             validate_test_coverage(test_coverage)
             if feedback is None:
@@ -631,6 +635,8 @@ class Service:
                 if review["status"] == "approved":
                     if answers != review["answers"]:
                         raise ValueError("Request a test revision to change answers after approval.")
+                    if bool(browser_checks) != bool(review.get("browser_checks")):
+                        raise ValueError("Request a test revision to change browser checks after approval.")
                     return c
                 approval_hash = digest({"proposal": review["proposal"], "answers": answers})
                 if (review["status"] == "generation_failed" and review.get("approved_at")
@@ -642,7 +648,7 @@ class Service:
                     action = "test_generation_retry_requested"
                 else:
                     review.update(status="approved", answers=answers, approved_at=now(), error=None,
-                                  approval_sha256=approval_hash)
+                                  approval_sha256=approval_hash, browser_checks=bool(browser_checks))
                     action = "tests_approved"
             db.execute("UPDATE objects SET data=? WHERE kind='comparison' AND id=?",
                        (json.dumps(c), comparison_id))
@@ -650,6 +656,7 @@ class Service:
             "review_id": c["test_review"]["id"], "revision": c["test_review"]["revision"],
             "approval_sha256": c["test_review"].get("approval_sha256"),
             "answers": c["test_review"].get("answers") if action == "tests_approved" else None,
+            "browser_checks": bool(c["test_review"].get("browser_checks")),
             "test_coverage": c["test_review"].get("test_coverage", "comprehensive"),
             "feedback": feedback})
         return self.store.detail(comparison_id)

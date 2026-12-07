@@ -25,6 +25,8 @@ import tomllib
 import configparser
 from pathlib import Path, PurePosixPath
 
+from .browser import instructions as browser_instructions
+
 # ── Constants ────────────────────────────────────────────────────────────────
 
 MANIFEST_NAME = ".mchc-tests.json"
@@ -932,11 +934,14 @@ def format_fix_feedback(
     locked_paths: list[str],
     round_k: int,
     total_rounds: int,
+    browser: dict | None = None,
 ) -> str:
     """Format feedback for a fix turn (verified checks have failures).
 
     Each entry in failing_checks should have keys:
         id, scenario_id, scenario_title, command, exit_code, counts, log_tail
+    and may have end_to_end (the approved scenario's flag). browser is the stage's
+    browser summary (arena/browser.py), restated so the fix turn keeps the same rules.
     """
     lines = [
         f"FIX REQUIRED (round {round_k} of {total_rounds})."
@@ -969,6 +974,15 @@ def format_fix_feedback(
         "Fix the IMPLEMENTATION to make the failing checks pass. "
         "Do not change, delete, or weaken locked test files — the application will restore them."
     )
+    if any(check.get("end_to_end") for check in failing_checks):
+        lines.append("")
+        lines.append(
+            "END-TO-END: a failing check above is an end-to-end scenario. The delivered program does not "
+            "start, or does not complete this journey, the way its user runs it. Fix the implementation or "
+            "the project setup (dependencies, interpreter pin, start command), not the test.")
+    if browser is not None:
+        lines.append("")
+        lines.append(browser_instructions(browser))
     return "\n".join(lines)
 
 

@@ -16,8 +16,8 @@ let harnessConfigPlan = null;
 const judgeDrafts = new Map();
 const testReviewDrafts = new Map();
 const testCoverageOptions = [
-  {value:"focused",label:"Small suite",description:"5–8 scenarios covering main workflows and important failures. Fewer tokens and less preparation time."},
-  {value:"comprehensive",label:"Comprehensive",description:"Full coverage of stated requirements, boundaries, errors and relevant integrations. More tests, tokens and preparation time."}
+  {value:"focused",label:"Small suite",description:"End-to-end checks of the running app first, then critical rules and representative boundaries. Fewer tokens and less preparation time."},
+  {value:"comprehensive",label:"Comprehensive",description:"End-to-end checks of the running app first, then full coverage of stated requirements, boundaries, errors and integrations. More tests, tokens and preparation time."}
 ];
 let testReviewSignature = "";
 let connected = false, connecting = false;
@@ -319,7 +319,9 @@ function usageLabel(run) {
   return `<span title="${esc(usage?.unavailable_reason || "")}">${esc(label)}</span>${creditsNote(run)}`;
 }
 function artifactLocations(run) {
-  const output = run.project_output, snapshot = run.artifacts?.snapshot;
+  // The evaluated code: the tested snapshot once the test stage saved one.
+  const output = run.project_output, snapshot = run.artifacts?.test_snapshot || run.artifacts?.snapshot;
+  const patchPath = run.artifacts?.test_snapshot ? run.artifacts?.test_patch : run.artifacts?.patch;
   if(!output && !snapshot) return "";
   const storage = run.artifact_storage;
   if(storage?.status === "archived") {
@@ -327,10 +329,10 @@ function artifactLocations(run) {
   }
   const currentOutput = ["published", "pending"].includes(output?.status);
   const note = output?.status === "published" ?
-    `Writable project copy · specification v${output.spec_version}${output.partial ? " · partial implementation" : ""}.` :
+    `Writable project copy · specification v${output.spec_version}${output.tested ? " · the code that was tested" : ""}${output.partial ? " · partial implementation" : ""}.` :
     output?.status === "pending" ? "This folder receives the code when the harness's implementation is saved." :
     output?.error || output?.note || "";
-  return `<div class="evidence-row"><h3>Saved artifact locations</h3>${currentOutput?`<p class="artifact-path"><b>Project code folder</b><code>${esc(output.path)}</code></p>`:""}${note?`<p>${esc(note)}</p>`:""}${snapshot?`<p class="artifact-path"><b>Evaluation snapshot</b><code>${esc(snapshot)}</code></p><p>The snapshot preserves the code used for evaluation, independently of edits to the project copy.</p><p class="artifact-path"><b>Patch</b><code>${esc(run.artifacts.patch || "")}</code></p>`:""}</div>`;
+  return `<div class="evidence-row"><h3>Saved artifact locations</h3>${currentOutput?`<p class="artifact-path"><b>Project code folder</b><code>${esc(output.path)}</code></p>`:""}${note?`<p>${esc(note)}</p>`:""}${snapshot?`<p class="artifact-path"><b>Evaluation snapshot</b><code>${esc(snapshot)}</code></p><p>The snapshot preserves the code used for evaluation, independently of edits to the project copy.</p><p class="artifact-path"><b>Patch</b><code>${esc(patchPath || "")}</code></p>`:""}</div>`;
 }
 function projectOutputSummary(run) {
   const output = run?.project_output;
@@ -889,7 +891,7 @@ function renderTestReview() {
   }
   const proposal = review.proposal;
   const coverage = review.test_coverage || current.test_coverage || "comprehensive";
-  const draft = testReviewDrafts.get(review.id) || {feedback:"", answers:{...review.answers}};
+  const draft = testReviewDrafts.get(review.id) || {feedback:"", answers:{...review.answers}, browser_checks:false};
   draft.test_coverage ||= coverage;
   const approvalRecorded = !!review.approved_at;
   if(approvalRecorded) draft.answers = {...review.answers};
@@ -926,7 +928,7 @@ function renderTestReview() {
     ${review.failure ? testReviewFailureBlock(review.failure) : review.status==="generation_failed" ? '<p class="notice">The approved tests could not be developed, so these checks have not run. Your approval is retained; retry develops the same approved scenarios.</p>' : ""}
     ${!review.failure && review.error ? `<p class="notice" role="alert">${esc(review.error)}</p>` : ""}
     ${proposal ? `<p>${esc(proposal.summary)}</p>
-      <div class="test-scenarios">${proposal.test_cases.map((test,index)=>`<article class="test-scenario"><h3>${index+1}. ${esc(test.title)} <span class="subtle">${esc(test.group)}</span></h3><ol>${test.steps.map(step=>`<li>${esc(step)}</li>`).join("")}</ol><p><b>Expected result:</b> ${esc(test.expected_result)}</p><p><b>Test data:</b> ${esc(test.test_data)}</p></article>`).join("")}</div>
+      <div class="test-scenarios">${proposal.test_cases.map((test,index)=>`<article class="test-scenario"><h3>${index+1}. ${esc(test.title)} <span class="subtle">${esc(test.group)}</span>${test.end_to_end ? ' <span class="e2e-badge">End-to-end</span>' : ""}</h3><ol>${test.steps.map(step=>`<li>${esc(step)}</li>`).join("")}</ol><p><b>Expected result:</b> ${esc(test.expected_result)}</p><p><b>Test data:</b> ${esc(test.test_data)}</p></article>`).join("")}</div>
       ${proposal.assumptions?.length ? `<details><summary>Assumptions to review</summary>${list(proposal.assumptions)}</details>` : ""}
       ${proposal.limitations?.length ? `<details><summary>What these tests will not establish</summary>${list(proposal.limitations)}</details>` : ""}
       ${proposal.questions.length ? approvalRecorded ?
@@ -937,6 +939,9 @@ function renderTestReview() {
     <label for="test-review-feedback">Changes to the proposed tests</label>
     <textarea id="test-review-feedback" rows="3" maxlength="20000" ${canChange?"":"disabled"} placeholder="For example: test the actual CLI, cover unknown locations, and use realistic API responses…">${esc(draft.feedback)}</textarea>
     <p class="subtle">Feedback changes the tests. Use Shared task to change what the application should do.</p>
+    ${proposal ? approvalRecorded
+      ? `<p class="browser-consent">${review.browser_checks ? "<b>Browser checks:</b> allowed. A headless Chromium is downloaded once to this Mac, outside the repository, and end-to-end checks click through web pages with it." : "<b>Browser checks:</b> not allowed. End-to-end checks drive web pages over HTTP; no browser is downloaded."}</p>`
+      : `<label class="browser-consent"><input type="checkbox" id="browser-checks" ${draft.browser_checks?"checked":""} ${canApprove?"":"disabled"}> Allow browser checks: download Playwright's Chromium headless shell (about 200 MB) to this Mac, outside the repository, so end-to-end checks can click through web pages. Without it, checks drive pages over HTTP.</label>` : ""}
     <div class="test-review-actions"><button id="request-test-changes" type="button" class="secondary" ${canChange?"":"disabled"}>Request changes</button>
       ${review.status==="proposal_failed" ? `<button id="retry-test-proposal" class="secondary" ${retryBlocked?"disabled":""}>Retry proposal</button>`:""}
       <button id="approve-tests" type="button" class="primary" ${canApprove?"":"disabled"}>${draft.test_coverage!==coverage?"Regenerate proposal first":approvalLabel}</button></div>
@@ -949,6 +954,7 @@ function renderTestReview() {
     catch(e) { toast(e.message); }
   };
   document.querySelectorAll("[data-test-answer]").forEach(el=>el.oninput=()=>{draft.answers[el.dataset.testAnswer]=el.value;});
+  if($("browser-checks")) $("browser-checks").onchange=e=>{draft.browser_checks=e.target.checked;};
   document.querySelectorAll('[name="review-test-coverage"]').forEach(el=>el.onchange=()=>{
     if(!el.checked) return;
     draft.test_coverage=el.value;
@@ -986,7 +992,7 @@ function renderTestReview() {
     if(draft.test_coverage!==coverage) return toast("Regenerate and review the proposal for the selected coverage before approving.");
     const answers=Object.fromEntries((proposal?.questions || []).map(q=>[q.id,(draft.answers[q.id] || "").trim()]));
     if(Object.values(answers).some(value=>!value)) return toast("Answer every test-review question before approving.");
-    return submit("approve",{answers});
+    return submit("approve",{answers, browser_checks:!!draft.browser_checks});
   };
 }
 function renderTable() {

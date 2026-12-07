@@ -24,6 +24,7 @@ from pathlib import Path
 
 from .adapters.common import HarnessTurnError
 from .check_packages import package_environment
+from .browser import SANDBOX_RULES as BROWSER_RULES, check_environment as browser_environment
 from .config import Config
 from .loopback import (check_environment, check_lane, free_ports, listening_ports, loopback_range,
                        open_ports, write_hooks)
@@ -70,6 +71,13 @@ def tool_paths():
             if path.exists():
                 paths[helper] = path
     return paths
+
+
+def turn_browser(run, phase):
+    """The browser a coding turn may run: only a test-stage turn of a comparison whose tests were
+    approved with browser checks, so it can run them as the re-run will (arena/browser.py)."""
+    browser = run.get("test_browser") if phase in ("test", "repair", "fix") else None
+    return browser if browser and browser.get("status") == "available" else None
 
 
 def runtime_roots():
@@ -312,7 +320,7 @@ class Native:
             raise RuntimeError(f"Native sandbox unavailable (exit {code}); run multi-coding-harness-compare start from a normal terminal. " + error.strip())
         paths = {name: str(path) for name, path in tool_paths().items()}
         signature = {"os": platform.platform(), "python": sys.version.split()[0],
-            "python_environment": sys.prefix, "private_environment_version": 7, "tools": {
+            "python_environment": sys.prefix, "private_environment_version": 8, "tools": {
             name: {"path": path, "size": Path(path).stat().st_size,
                    "mtime_ns": Path(path).stat().st_mtime_ns} for name, path in paths.items()}}
         return {"backend": "native", "isolation": "macOS Seatbelt default-deny",
@@ -395,7 +403,12 @@ class Native:
                 run["harness"], cfg, home, configured_region=_configured_region)
             env.update(host_env)
             reads |= host_reads
-        policy = profile(reads, writes, ports, network=True, graal_signals=run["harness"] == "claude")
+        browser = turn_browser(run, phase)
+        if browser:
+            reads.add(Path(browser["browsers_path"]))
+            env.update(browser_environment(browser))
+        policy = profile(reads, writes, ports, network=True, graal_signals=run["harness"] == "claude") \
+            + (BROWSER_RULES if browser else "")
         policy_file = root / "sandbox.sb"
         policy_file.write_text(policy)
         # No PORT: an app that reads it would move off the port its own tests expect, and
@@ -535,7 +548,7 @@ class Native:
                 await self.stop(file.stem)
 
     async def execute_check(self, name, execution, acceptance, regression, command_text,
-                            cancellation=None, *, lane=None, root=None):
+                            cancellation=None, *, lane=None, root=None, uv_python=None, browser=None):
         """Run one check command in the native macOS sandbox.
 
         root is the evaluation: the HOME, wheels, verification context, reports and port hooks
@@ -543,15 +556,23 @@ class Native:
         this check's own policy, pytest.ini, uv boundary and TMPDIR, so checks running at once
         never share them. lane holds the ports (loopback.check_lane); without one, this check
         takes the whole range alone.
+
+        uv_python, when provided, is the UV_PYTHON request string shared by all uv projects in
+        this round (e.g. "cpython-3.13.5-macos-x86_64-none"), so checks use the same interpreter
+        that was used to install them.
+
+        browser, when given, is the installed browser's record (arena/browser.py), for a
+        comparison whose tests were approved with browser checks: the check may launch it.
         """
         if lane is None:
             async with check_lane(self.config, cancellation, exclusive=True) as lane:
                 return await self._check(name, execution, acceptance, regression, command_text,
-                                         cancellation, lane, root)
+                                         cancellation, lane, root, uv_python, browser)
         return await self._check(name, execution, acceptance, regression, command_text,
-                                 cancellation, lane, root)
+                                 cancellation, lane, root, uv_python, browser)
 
-    async def _check(self, name, execution, acceptance, regression, command_text, cancellation, lane, root):
+    async def _check(self, name, execution, acceptance, regression, command_text, cancellation, lane, root,
+                     uv_python=None, browser=None):
         private = execution.parent
         root = private if root is None else root
         home, temporary = root / "home", private_tmp(private)
@@ -570,13 +591,16 @@ class Native:
         hooks = write_hooks(root)
         busy = await asyncio.to_thread(listening_ports)
         ports = free_ports(self.config, busy, lane=lane)
-        policy.write_text(profile(runtime_roots() | {acceptance, regression, wheels, context, pytest_config,
-                                                    uv_settings_boundary(private), hooks, root / "runtime-probe"},
-                                  {execution, home, temporary, reports}, ports, hide_above=private,
+        reads = runtime_roots() | {acceptance, regression, wheels, context, pytest_config,
+                                   uv_settings_boundary(private), hooks, root / "runtime-probe"}
+        if browser:
+            reads.add(Path(browser["browsers_path"]))
+        policy.write_text(profile(reads, {execution, home, temporary, reports}, ports, hide_above=private,
                                   loopback=open_ports(self.config, busy, lane=lane))
                           # Pytest lists its root directory during collection.
                           # Grant that directory entry, not its other files.
-                          + f"\n(allow file-read* (literal {_q(private.resolve())}))\n")
+                          + f"\n(allow file-read* (literal {_q(private.resolve())}))\n"
+                          + (BROWSER_RULES if browser else ""))
         python = home / ".verification-python/bin/python"
         env = private_environment(home, temporary, execution,
                                   python=python if python.exists() else None)
@@ -585,14 +609,17 @@ class Native:
                    PIP_DISABLE_PIP_VERSION_CHECK="1", PIP_NO_CACHE_DIR="1",
                    MCHC_VERIFICATION_CONTEXT=str(context))
         # uv and npm find offline what the project's install left in this HOME (check_packages).
-        env.update(package_environment(home, online=False))
+        # Pass the common UV_PYTHON so uv picks the same interpreter the install used.
+        env.update(package_environment(home, online=False, uv_python=uv_python))
         env.update(check_environment(self.config, busy, ports, command_text, hooks, lane=lane))
+        if browser:
+            env.update(browser_environment(browser))
         self.jobs[name] = {"policy": policy, "env": env, "cwd": execution, "known": {}}
         process = await self.launch(name, ["/bin/sh", "-c", command_text])
         return await self._finish(name, process, self.config.check_seconds, cancellation)
 
     async def prepare_project(self, name, root, tree, project, command_text, seconds, cancellation=None,
-                              online=True, private=None):
+                              online=True, private=None, uv_python=None):
         """Run a project's own install command, sandboxed like its checks (check_packages).
 
         Online, it works in a scratch copy and keeps what it downloads in the checks' private
@@ -600,6 +627,9 @@ class Native:
         only *tree* and that HOME, and gets no credentials, no acceptance tests and none of this
         Mac's files. private (default root) holds its policy, uv boundary and TMPDIR, so
         installs into checks' own copies running at once never share them.
+
+        uv_python pins the interpreter uv uses for this project, reproducing the developer's
+        workstation choice (see arena/developer_python.py).
         """
         private = root if private is None else private
         home, temporary = root / "home", private_tmp(private)
@@ -612,7 +642,7 @@ class Native:
         python = home / ".verification-python/bin/python"
         env = private_environment(home, temporary, project, python=python if python.exists() else None)
         env.pop("PYTHONPATH", None)
-        env.update(package_environment(home, online=online))
+        env.update(package_environment(home, online=online, uv_python=uv_python))
         self.jobs[name] = {"policy": policy, "env": env, "cwd": project, "known": {}}
         process = await self.launch(name, ["/bin/sh", "-c", command_text])
         return await self._finish(name, process, seconds, cancellation)

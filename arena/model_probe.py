@@ -60,7 +60,7 @@ async def discover(harness):
         command = acp_command("kiro-cli", await version("kiro-cli", "--version", timeout=60))
     rpc = await RPC(command, reject_request, ignore_notification).start()
     try:
-        client = {"name": "mchc", "version": "1.5.0"}
+        client = {"name": "mchc", "version": "1.6.0"}
         if harness == "codex":
             await rpc.call("initialize", {"clientInfo": client,
                 "capabilities": {"experimentalApi": True}}, 60)

@@ -38,10 +38,15 @@ def test_weekly_forecast():
 
 
 def filler_proposal():
-    """What the planner actually submitted: real questions, empty scenarios."""
+    """What the planner actually submitted: real questions, empty scenarios.
+
+    end_to_end=True lets Pydantic accept the proposal; filler content is detected
+    separately by proposal_content_issues.
+    """
     return FocusedTestProposal(summary="placeholder",
         test_cases=[TestScenario(id="placeholder", title="placeholder", steps=["placeholder"],
-                                 expected_result="placeholder", test_data="placeholder")],
+                                 expected_result="placeholder", test_data="placeholder",
+                                 end_to_end=True)],
         questions=[ReviewQuestion(id="Q1-MODEL-ID", question="Which Bedrock model id?",
                                   suggested_answer="A Sonnet id from the catalogue")],
         assumptions=["ACC-SDK-WIRING proves the real BedrockModel constructor runs."])
@@ -53,7 +58,8 @@ def real_proposal():
             TestScenario(id="ACC-CURRENT", title="Current conditions for a city name",
                 steps=["Run the CLI with 'weather in Boston right now'."],
                 expected_result="Temperature, humidity and wind are reported for Boston.",
-                test_data="Controlled geocoding and forecast fixtures"),
+                test_data="Controlled geocoding and forecast fixtures",
+                end_to_end=True),
             TestScenario(id="ACC-FORECAST", title="Seven day forecast for a zipcode",
                 steps=["Run the CLI with 'week forecast for 01746'."],
                 expected_result="Seven dated rows with high, low and precipitation chance.",

@@ -2052,6 +2052,7 @@ class TestVerificationCrashAfterCompletedRound(_Base):
             }
 
         async def fake_review(*a, **kw):
+            captured["test_file_contents"] = a[3]
             return {"ratings": fake_ratings}
 
         verify_calls = [0]
@@ -2079,6 +2080,10 @@ class TestVerificationCrashAfterCompletedRound(_Base):
                 self.cid, self.comparison, self.approved_review,
                 self.comparison["spec_version"])
 
+        # The review sees the tests the harness wrote in the test stage: they are in
+        # the tested snapshot only, never in the development snapshot.
+        self.assertEqual(captured.get("test_file_contents"),
+                         {"tests/test_foo.py": "def test_foo(): assert True\n"})
         # ratings must be non-None (rated-scores path, not incomplete_reason path)
         self.assertIsNotNone(captured.get("ratings"),
                              "ratings must be passed to evaluate_candidate for case (b).")

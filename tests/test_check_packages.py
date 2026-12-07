@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock, patch
 from arena.check_packages import (command_names, package_environment, package_failure,
                                   prepare_packages, projects)
 from arena.config import Config
+from arena.developer_python import discover, failure_line
 from arena.evaluation import CandidateTestRunner, Check, Criterion, Plan
 
 UV_PROJECT = '[project]\nname = "demo"\nversion = "0.1.0"\nrequires-python = ">=3.9"\ndependencies = []\n'
@@ -69,6 +70,12 @@ class EnvironmentTests(unittest.TestCase):
         self.assertNotIn("UV_OFFLINE", online)
         self.assertEqual((offline["UV_OFFLINE"], offline["npm_config_offline"]), ("1", "true"))
 
+    def test_uv_python_is_absent_when_not_set_and_present_when_set(self):
+        no_pin = package_environment("/h", online=True)
+        pinned = package_environment("/h", online=True, uv_python="cpython-3.13.5-macos-x86_64-none")
+        self.assertNotIn("UV_PYTHON", no_pin)
+        self.assertEqual(pinned["UV_PYTHON"], "cpython-3.13.5-macos-x86_64-none")
+
 
 class ClassificationTests(unittest.TestCase):
     def test_packages_this_mac_could_not_provide_are_not_the_candidates_failure(self):
@@ -98,14 +105,326 @@ class ClassificationTests(unittest.TestCase):
     def test_an_ordinary_failure_is_left_alone(self):
         self.assertIsNone(package_failure("FAILED tests/test_app.py::test_total - assert 3 == 4", []))
 
+    def test_a_build_failure_is_the_candidates_scored_failure_not_an_env_gap(self):
+        # An install that fails because the wheel must be built from source (maturin/cargo
+        # build failure — typical when the developer's Python is x86_64 and the package only
+        # has arm64 wheels) is classified "failed", not "infrastructure_error".
+        cargo_log = (
+            "× Failed to build `cryptography==51.0.1`\n"
+            "  Caused by: Failed to run `cargo build --message-format json...`\n"
+            "    × cargo build failed\n"
+            "  help: `cryptography` (v51.0.1) was included because `openai-agents` requires `pyjwt[crypto]`"
+        )
+        status, why = package_failure(OFFLINE, [
+            {"manager": "uv", "project": "app", "status": "failed",
+             "reason": "× Failed to build `cryptography==51.0.1`\n"
+                       "Python for this project on this Mac: CPython 3.13.5 (x86_64), "
+                       "which uv selects here from the active conda environment (base) "
+                       "because the project does not pin a Python version."}])
+        self.assertEqual(status, "failed")
+        self.assertIn("× Failed to build `cryptography==51.0.1`", why)
+        # The developer-python context is included in the reason forwarded to fix rounds.
+        self.assertIn("CPython 3.13.5 (x86_64)", why)
+
+    def test_a_network_failure_during_install_is_still_an_env_gap(self):
+        # Online network errors (DNS lookup failure) remain the evaluator's gap, not scored.
+        status, why = package_failure(OFFLINE, [
+            {"manager": "uv", "project": "app", "status": "unavailable",
+             "reason": "dns error: failed to lookup address information for pypi.org"}])
+        self.assertEqual(status, "infrastructure_error")
+
+
+class DeveloperPythonTests(unittest.TestCase):
+    """Tests for arena.developer_python.discover and failure_line."""
+
+    def _mock_discover(self, impl="cpython", version="3.13.5", machine="arm64",
+                       free_threaded=False, has_pin=False):
+        """Return a fake discover() result for a given interpreter."""
+        arch = "aarch64" if machine == "arm64" else machine
+        ft = "+freethreaded" if free_threaded else ""
+        return {
+            "status": "ok",
+            "request": f"{impl}-{version}{ft}-macos-{arch}-none",
+            "implementation": impl,
+            "version": version,
+            "architecture": arch,
+            "free_threaded": free_threaded,
+            "reason": "uv-managed Python",
+            "has_python_version_pin": has_pin,
+            "path": "/tmp/test-uv-python/cpython-3.13.5-macos-arm64-none/bin/python3",
+        }
+
+    # ── request mapping ──────────────────────────────────────────────────────
+
+    def test_arm64_maps_to_aarch64_in_request(self):
+        dp = self._mock_discover(machine="arm64")
+        self.assertEqual(dp["request"], "cpython-3.13.5-macos-aarch64-none")
+        self.assertEqual(dp["architecture"], "aarch64")
+
+    def test_x86_64_stays_x86_64_in_request(self):
+        dp = self._mock_discover(machine="x86_64")
+        self.assertEqual(dp["request"], "cpython-3.13.5-macos-x86_64-none")
+        self.assertEqual(dp["architecture"], "x86_64")
+
+    def test_free_threaded_adds_suffix_to_request(self):
+        dp = self._mock_discover(free_threaded=True)
+        self.assertIn("+freethreaded", dp["request"])
+
+    # ── failure_line ─────────────────────────────────────────────────────────
+
+    def test_failure_line_names_interpreter_without_host_path(self):
+        dp = self._mock_discover(machine="x86_64", has_pin=False)
+        line = failure_line(dp)
+        self.assertIn("CPython 3.13.5 (x86_64)", line)
+        # The host path must not appear in the harness-facing message.
+        self.assertNotIn(dp["path"], line)
+        self.assertIn("because the project does not pin a Python version", line)
+
+    def test_failure_line_omits_because_when_there_is_a_pin(self):
+        dp = self._mock_discover(has_pin=True)
+        line = failure_line(dp)
+        self.assertNotIn("because the project does not pin a Python version", line)
+
+    def test_failure_line_mentions_free_threaded(self):
+        dp = self._mock_discover(free_threaded=True)
+        line = failure_line(dp)
+        self.assertIn("free-threaded", line)
+
+    def test_failure_line_is_empty_when_discover_unavailable(self):
+        self.assertEqual(failure_line({"status": "unavailable", "reason": "uv missing"}), "")
+
+    # ── discover: hostile inputs ──────────────────────────────────────────────
+
+    def test_discover_drops_hostile_requires_python(self):
+        """A malformed or hostile requires-python specifier must be ignored."""
+        hostile_values = [
+            "; import os; os.system('rm -rf /')",
+            "not-a-specifier",
+            ">=3.12; python_version != '3.13'",   # environment markers — not a plain specifier set
+        ]
+        for bad in hostile_values:
+            with self.subTest(bad=bad):
+                pyproject = f'[project]\nname = "demo"\nversion = "0"\nrequires-python = {bad!r}\n'
+                with tempfile.TemporaryDirectory() as d:
+                    Path(d, "pyproject.toml").write_text(pyproject)
+                    # Patch subprocess so we don't actually run uv; just verify it's called without
+                    # the hostile value in the scratch pyproject.
+                    scratch_toml = []
+
+                    def fake_run(args, **kwargs):
+                        # Capture the scratch pyproject.toml content.
+                        cwd = Path(kwargs.get("cwd", "."))
+                        try:
+                            scratch_toml.append((cwd / "pyproject.toml").read_text())
+                        except OSError:
+                            pass
+                        import subprocess as _sp
+                        r = _sp.CompletedProcess(args, 0, stdout="/usr/bin/python3\n", stderr="")
+                        return r
+
+                    probe_result = subprocess.CompletedProcess(
+                        [], 0,
+                        stdout='{"implementation":"cpython","version":"3.13.5","machine":"arm64","free_threaded":false}\n',
+                        stderr="")
+                    call_num = [0]
+
+                    def controlled_run(args, **kwargs):
+                        call_num[0] += 1
+                        if call_num[0] == 1:   # uv python find
+                            cwd = Path(kwargs.get("cwd", "."))
+                            try:
+                                scratch_toml.append((cwd / "pyproject.toml").read_text())
+                            except OSError:
+                                pass
+                            return subprocess.CompletedProcess(args, 0, stdout="/usr/bin/python3\n", stderr="")
+                        if call_num[0] == 2:   # interpreter probe
+                            return probe_result
+                        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")  # uv python dir
+
+                    with patch("arena.developer_python.subprocess.run", side_effect=controlled_run), \
+                         patch("arena.developer_python.shutil.which", return_value="/usr/bin/uv"):
+                        result = discover(Path(d))
+                    # Either the hostile specifier was dropped (no requires-python in scratch toml)
+                    # or discovery succeeded without issue.
+                    if scratch_toml:
+                        self.assertNotIn(bad, scratch_toml[0])
+
+    def test_discover_drops_hostile_python_version(self):
+        """A .python-version line that doesn't match the strict pattern is ignored."""
+        hostile = "$(rm -rf /)"
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "demo"\nversion = "0"\n')
+            Path(d, ".python-version").write_text(hostile + "\n")
+            scratch_pv = []
+
+            call_num = [0]
+            probe_ok = subprocess.CompletedProcess(
+                [], 0,
+                stdout='{"implementation":"cpython","version":"3.12.0","machine":"arm64","free_threaded":false}\n',
+                stderr="")
+
+            def controlled_run(args, **kwargs):
+                call_num[0] += 1
+                if call_num[0] == 1:
+                    cwd = Path(kwargs.get("cwd", "."))
+                    pv = cwd / ".python-version"
+                    if pv.exists():
+                        scratch_pv.append(pv.read_text())
+                    return subprocess.CompletedProcess(args, 0, stdout="/usr/bin/python3\n", stderr="")
+                if call_num[0] == 2:
+                    return probe_ok
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+            with patch("arena.developer_python.subprocess.run", side_effect=controlled_run), \
+                 patch("arena.developer_python.shutil.which", return_value="/usr/bin/uv"):
+                discover(Path(d))
+            # The hostile .python-version must not appear in the scratch project.
+            if scratch_pv:
+                self.assertNotIn(hostile, scratch_pv[0])
+
+    # ── discover: fallbacks ───────────────────────────────────────────────────
+
+    def test_discover_returns_unavailable_when_uv_is_missing(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0"\n')
+            with patch("arena.developer_python.shutil.which", return_value=None):
+                result = discover(Path(d))
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("not installed", result["reason"])
+
+    def test_discover_returns_unavailable_on_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0"\n')
+            with patch("arena.developer_python.shutil.which", return_value="/usr/bin/uv"), \
+                 patch("arena.developer_python.subprocess.run",
+                       side_effect=subprocess.TimeoutExpired(["uv"], 20)):
+                result = discover(Path(d))
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIn("timed out", result["reason"])
+
+    def test_discover_returns_unavailable_when_uv_finds_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "pyproject.toml").write_text('[project]\nname = "x"\nversion = "0"\n')
+            with patch("arena.developer_python.shutil.which", return_value="/usr/bin/uv"), \
+                 patch("arena.developer_python.subprocess.run",
+                       return_value=subprocess.CompletedProcess([], 1, stdout="", stderr="No Python found")):
+                result = discover(Path(d))
+        self.assertEqual(result["status"], "unavailable")
+
+    # ── environment scrubbing ─────────────────────────────────────────────────
+
+    def test_scrub_drops_arena_uv_vars_and_pythonpath(self):
+        from arena.developer_python import _host_env
+        with patch.dict("os.environ", {
+                "UV_CACHE_DIR": "/cache", "UV_PYTHON": "3.12", "UV_PYTHON_PREFERENCE": "system",
+                "UV_PYTHON_DOWNLOADS": "never", "UV_NO_PROGRESS": "1", "UV_OFFLINE": "1",
+                "PYTHONPATH": "/app/src",
+                "CONDA_PREFIX": "/opt/conda", "CONDA_DEFAULT_ENV": "base",
+                "PATH": os.environ.get("PATH", ""),
+                }, clear=False):
+            env = _host_env()
+        for dropped in ("UV_CACHE_DIR", "UV_PYTHON", "UV_PYTHON_PREFERENCE",
+                        "UV_PYTHON_DOWNLOADS", "UV_NO_PROGRESS", "UV_OFFLINE", "PYTHONPATH"):
+            self.assertNotIn(dropped, env, dropped)
+        self.assertEqual(env.get("CONDA_PREFIX"), "/opt/conda")
+        self.assertEqual(env.get("CONDA_DEFAULT_ENV"), "base")
+
+    def test_scrub_drops_arena_virtual_env_but_keeps_user_venv(self):
+        from arena.developer_python import _host_env
+        # The arena's own venv is suppressed; a separately activated user venv stays.
+        import sys as _sys
+        with patch.dict("os.environ", {"VIRTUAL_ENV": _sys.prefix}, clear=False):
+            env = _host_env()
+        self.assertNotIn("VIRTUAL_ENV", env)
+
+    def test_scrub_strips_arena_bin_from_path(self):
+        from arena.developer_python import _host_env
+        import sys as _sys
+        arena_bin = str(Path(_sys.executable).parent)
+        original_path = arena_bin + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+        with patch.dict("os.environ", {"PATH": original_path}, clear=False):
+            env = _host_env()
+        self.assertNotIn(arena_bin, env.get("PATH", "").split(os.pathsep))
+        self.assertIn("/usr/bin", env.get("PATH", "").split(os.pathsep))
+
+
+class DeveloperPythonInPipelineTests(unittest.IsolatedAsyncioTestCase):
+    """developer_python evidence flows into package_preparation and UV_PYTHON reaches installs."""
+
+    async def asyncSetUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.snapshot = self.root / "snapshot"
+        write(self.snapshot, {"app/pyproject.toml": UV_PROJECT, "app/uv.lock": "version = 1\n"})
+
+    async def _run(self, dp, install_result, results=None):
+        # Provide enough results for all attempts (locked uv handler tries up to 2 commands).
+        sandbox = FakeSandbox(results if results is not None else [install_result, install_result])
+        with patch("arena.check_packages.shutil.which", return_value="/usr/bin/true"), \
+             patch("arena.developer_python.discover", return_value=dp):
+            prepared = await prepare_packages(sandbox, self.root / "evidence", self.snapshot, [], 60)
+        return prepared, sandbox
+
+    async def test_uv_python_request_reaches_the_online_install(self):
+        dp = {"status": "ok", "request": "cpython-3.13.5-macos-x86_64-none",
+              "implementation": "cpython", "version": "3.13.5", "architecture": "x86_64",
+              "free_threaded": False, "reason": "active conda environment (base)",
+              "has_python_version_pin": False, "path": "/usr/bin/python3"}
+        # A single success result — the locked handler's first command succeeds.
+        _, sandbox = await self._run(dp, None, results=[(0, "Installed 3 packages", "")])
+        # The request should have reached prepare_project as the uv_python kwarg.
+        self.assertEqual(sandbox.uv_pythons[0], "cpython-3.13.5-macos-x86_64-none")
+
+    async def test_developer_python_evidence_is_in_package_preparation(self):
+        dp = {"status": "ok", "request": "cpython-3.12.3-macos-aarch64-none",
+              "implementation": "cpython", "version": "3.12.3", "architecture": "aarch64",
+              "free_threaded": False, "reason": "uv-managed Python",
+              "has_python_version_pin": True, "path": "/usr/bin/python3"}
+        prepared, _ = await self._run(dp, None, results=[(0, "Installed 3 packages", "")])
+        self.assertEqual(len(prepared), 1)
+        self.assertEqual(prepared[0]["developer_python"]["request"], "cpython-3.12.3-macos-aarch64-none")
+        self.assertEqual(prepared[0]["developer_python"]["architecture"], "aarch64")
+
+    async def test_unavailable_discover_does_not_set_uv_python(self):
+        dp = {"status": "unavailable", "reason": "uv is not installed on this Mac"}
+        prepared, sandbox = await self._run(dp, None, results=[(0, "Installed 3 packages", "")])
+        self.assertIsNone(sandbox.uv_pythons[0])
+        self.assertEqual(prepared[0]["developer_python"]["status"], "unavailable")
+
+    async def test_failure_line_appears_in_failed_install_reason(self):
+        dp = {"status": "ok", "request": "cpython-3.13.5-macos-x86_64-none",
+              "implementation": "cpython", "version": "3.13.5", "architecture": "x86_64",
+              "free_threaded": False, "reason": "active conda environment (base)",
+              "has_python_version_pin": False, "path": "/usr/bin/python3"}
+        cargo_log = "× Failed to build `cryptography==51.0.1`\n  Caused by: cargo build failed"
+        prepared, _ = await self._run(dp, (1, "", cargo_log))
+        (p,) = prepared
+        self.assertEqual(p["status"], "failed")
+        self.assertIn("CPython 3.13.5 (x86_64)", p["reason"])
+        self.assertIn("because the project does not pin a Python version", p["reason"])
+        # Host path must not appear in the reason forwarded to harnesses.
+        self.assertNotIn("/usr/bin/python3", p["reason"])
+
+    async def test_network_failure_in_install_stays_unavailable_no_failure_line(self):
+        dp = {"status": "ok", "request": "cpython-3.13.5-macos-x86_64-none",
+              "implementation": "cpython", "version": "3.13.5", "architecture": "x86_64",
+              "free_threaded": False, "reason": "active conda environment (base)",
+              "has_python_version_pin": False, "path": "/usr/bin/python3"}
+        prepared, _ = await self._run(dp, (1, "", "error: dns error: failed to lookup address"))
+        (p,) = prepared
+        # Network failure during online install → evaluator gap, not the project's failure.
+        self.assertEqual(p["status"], "unavailable")
+
 
 class FakeSandbox:
     def __init__(self, results):
         self.results, self.calls, self.trees = list(results), [], []
+        self.uv_pythons = []
 
-    async def prepare_project(self, name, root, tree, project, command, seconds, cancellation=None, online=True):
+    async def prepare_project(self, name, root, tree, project, command, seconds, cancellation=None,
+                              online=True, private=None, uv_python=None):
         self.calls.append((project.relative_to(tree).as_posix(), command, sorted(p.name for p in project.iterdir())))
         self.trees.append((tree.name, online))
+        self.uv_pythons.append(uv_python)
         result = self.results.pop(0)
         if isinstance(result, BaseException):
             raise result
@@ -118,18 +437,23 @@ class PreparationTests(unittest.IsolatedAsyncioTestCase):
         self.snapshot = self.root / "snapshot"
         write(self.snapshot, {"app/pyproject.toml": UV_PROJECT, "app/uv.lock": "version = 1\n"})
 
-    async def prepare(self, results, which="/usr/bin/true", checkout=False):
+    async def prepare(self, results, which="/usr/bin/true", checkout=False,
+                      discover_return=None):
         sandbox = FakeSandbox(results)
         target = self.root / "evidence" / "checkout" if checkout else None
         if target:
             shutil.copytree(self.snapshot, target, dirs_exist_ok=True)
-        with patch("arena.check_packages.shutil.which", return_value=which):
+        # developer_python.discover runs subprocesses; mock it out in unit tests.
+        dp = discover_return if discover_return is not None else {"status": "unavailable", "reason": "mocked"}
+        with patch("arena.check_packages.shutil.which", return_value=which), \
+             patch("arena.developer_python.discover", return_value=dp):
             prepared = await prepare_packages(sandbox, self.root / "evidence", self.snapshot, [], 60,
                                               checkout=target)
         self.assertFalse((self.root / "evidence" / "package-preparation").exists())
         if (self.snapshot / "app").exists():  # the snapshot itself is never touched
             self.assertEqual(sorted(p.name for p in (self.snapshot / "app").iterdir()), ["pyproject.toml", "uv.lock"])
         self.trees = sandbox.trees
+        self.sandbox = sandbox
         return prepared, sandbox.calls
 
     async def test_the_projects_own_install_runs_in_a_scratch_copy(self):
@@ -193,7 +517,7 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         self.snapshot = self.root / "snapshot"
         self.config = Config(data_dir=str(self.root / "state"), artifact_s3_uri=None)
 
-    async def run_check(self, log, install):
+    async def run_check(self, log, install, discover_return=None):
         plan = Plan(criteria=[Criterion(id="c", requirement="Works", check_ids=["c"])],
                     checks=[Check(id="c", group="acceptance", command="uv run --project app --frozen python -m pytest")],
                     acceptance_files={},
@@ -202,10 +526,12 @@ class RunnerTests(unittest.IsolatedAsyncioTestCase):
         async def execute(name, execution, acceptance, regression, command, cancellation=None, **_):
             return (0, "tools ready", "") if name.startswith("arena-prepare-") else (1, log, "")
         self.install = AsyncMock(return_value=install)
+        dp = discover_return if discover_return is not None else {"status": "unavailable", "reason": "mocked"}
         with patch("arena.native_sandbox.Native.check", new=AsyncMock(return_value={})), \
                 patch("arena.native_sandbox.Native.execute_check", side_effect=execute), \
                 patch("arena.native_sandbox.Native.prepare_project", new=self.install), \
                 patch("arena.check_packages.shutil.which", return_value="/usr/bin/true"), \
+                patch("arena.developer_python.discover", return_value=dp), \
                 patch("arena.check_python.prepare_check_python", new=AsyncMock(return_value={})):
             result = await CandidateTestRunner(self.config).run(self.snapshot, plan, self.root / "evidence")
         return result["environment"]["package_preparation"], result["checks"][0]

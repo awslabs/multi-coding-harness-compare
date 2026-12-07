@@ -959,8 +959,8 @@ class ConfigTestStageTests(unittest.TestCase):
 # ── EVALUATOR_VERSION bumped ──────────────────────────────────────────────────
 
 class EvaluatorVersionTests(unittest.TestCase):
-    def test_evaluator_version_is_11(self):
-        self.assertEqual(EVALUATOR_VERSION, "11")
+    def test_evaluator_version_is_12(self):
+        self.assertEqual(EVALUATOR_VERSION, "12")
 
 
 # ── TEMPLATE_VERSION bumped ───────────────────────────────────────────────────

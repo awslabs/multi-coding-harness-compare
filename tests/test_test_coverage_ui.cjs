@@ -54,7 +54,7 @@ function browser() {
   assert.match(options,/value="focused" checked/);
   assert.match(options,/Small suite/);
   assert.match(options,/Comprehensive/);
-  assert.match(options,/5–8 scenarios/);
+  assert.match(options,/End-to-end checks of the running app first/);
   newForm.document.getElementById("prompt").value="Build a CLI";
   newForm.document.getElementById("project-mode").value="empty";
   vm.runInContext(app.slice(app.indexOf('$("task-form").onsubmit='),app.indexOf("const initialToken")),newForm.context);
@@ -135,5 +135,58 @@ function browser() {
   assert.match(review.nodes.get("test-review").innerHTML, /Test coverage:<\/b> Small suite/);
   assert.match(review.nodes.get("test-review").innerHTML, /Preparing test cases/);
   assert.doesNotMatch(review.nodes.get("test-review").innerHTML, /id="update-test-coverage"/);
+
+  // E2e badge: a scenario with end_to_end=true renders an "End-to-end" badge;
+  // a scenario without it does not.
+  const badgeReview = browser();
+  vm.runInContext(`
+    selected="comparison";
+    current={id:"comparison",status:"waiting_test_review",spec_version:1,runs:[],
+      artifact_readiness:{enabled:true,ready:true},test_review:{
+        id:"review",status:"awaiting_review",revision:1,spec_version:1,answers:{},
+        feedback:[],history:[],proposal:{summary:"Public CLI",questions:[],
+          test_cases:[
+            {id:"e2e-start",title:"Clean start",group:"acceptance",steps:["Start app"],
+             expected_result:"App responds",test_data:"Fresh copy",end_to_end:true},
+            {id:"unit-err",title:"Error path",group:"acceptance",steps:["Call with bad input"],
+             expected_result:"Error returned",test_data:"Invalid input",end_to_end:false}
+          ]}}};
+    renderTestReview();
+  `,badgeReview.context);
+  const badgeHtml = badgeReview.nodes.get("test-review").innerHTML;
+  // The e2e scenario's h3 carries the badge span; the non-e2e scenario's h3 does not.
+  assert.match(badgeHtml, /class="e2e-badge">End-to-end<\/span>/);
+  // Badge only on the e2e scenario: verify "Clean start" h3 ends with the badge,
+  // and "Error path" h3 ends without it (closes right after the group span).
+  assert.match(badgeHtml, /Clean start[^<]*<span class="subtle">acceptance<\/span> <span class="e2e-badge">End-to-end<\/span><\/h3>/);
+  assert.match(badgeHtml, /Error path[^<]*<span class="subtle">acceptance<\/span><\/h3>/);
+
+  // Browser checks: consent is a checkbox beside Approve, sent with the approval, and shown after it.
+  const consent = browser();
+  vm.runInContext(`
+    selected="comparison";
+    current={id:"comparison",status:"waiting_test_review",spec_version:1,runs:[],test_coverage:"focused",
+      artifact_readiness:{enabled:true,ready:true},test_review:{
+        id:"review",status:"awaiting_review",revision:1,spec_version:1,answers:{},test_coverage:"focused",
+        feedback:[],history:[],proposal:{summary:"Web app",questions:[],
+          test_cases:[{id:"e2e",title:"Clean start",group:"acceptance",steps:["Start"],
+            expected_result:"Up",test_data:"Fresh copy",end_to_end:true}]}}};
+    renderTestReview();
+  `,consent.context);
+  assert.match(consent.nodes.get("test-review").innerHTML, /id="browser-checks"/);
+  assert.match(consent.nodes.get("test-review").innerHTML, /Chromium headless shell \(about 200 MB\)/);
+  assert.doesNotMatch(consent.nodes.get("test-review").innerHTML, /id="browser-checks" checked/);
+  consent.nodes.get("browser-checks").onchange({target:{checked:true}});
+  await consent.nodes.get("approve-tests").onclick();
+  const approval = consent.requests.at(-1);
+  assert.equal(approval.path,"/comparisons/comparison/test-review/approve");
+  assert.equal(approval.data.browser_checks,true);
+  for (const [allowed, text] of [[true,/Browser checks:<\/b> allowed/],[false,/Browser checks:<\/b> not allowed/]]) {
+    vm.runInContext(`current.test_review={...current.test_review,status:"approved",approved_at:1,browser_checks:${allowed}};
+      testReviewSignature=""; renderTestReview();`,consent.context);
+    assert.match(consent.nodes.get("test-review").innerHTML, text);
+    assert.doesNotMatch(consent.nodes.get("test-review").innerHTML, /id="browser-checks"/);
+  }
+
   console.log("Test coverage selection, submission, review and approval UI checks passed.");
 })().catch(error=>{console.error(error);process.exitCode=1;});

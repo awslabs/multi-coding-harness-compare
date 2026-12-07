@@ -146,6 +146,8 @@ class TestFeedback(BaseModel):
 class TestApproval(BaseModel):
     review_id: str
     answers: dict[str, str] = Field(default_factory=dict)
+    # Consent to download a headless browser to this Mac for these tests' checks.
+    browser_checks: bool = False
 
 
 def create_app() -> FastAPI:
@@ -197,7 +199,7 @@ def create_app() -> FastAPI:
         await catalogue.close()
         await judge_catalogue.close()
 
-    app = FastAPI(title="multi-coding-harness-compare", version="1.5.0", lifespan=lifespan)
+    app = FastAPI(title="multi-coding-harness-compare", version="1.6.0", lifespan=lifespan)
     app.state.service = service
     app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]"])
     static = Path(__file__).parent / "static"
@@ -386,7 +388,7 @@ def create_app() -> FastAPI:
 
     @app.post("/api/comparisons/{id}/test-review/approve")
     def test_approval(id: str, data: TestApproval):
-        return service.review_tests(id, data.review_id, answers=data.answers)
+        return service.review_tests(id, data.review_id, answers=data.answers, browser_checks=data.browser_checks)
 
     @app.post("/api/comparisons/{id}/cancel")
     def cancel(id: str):

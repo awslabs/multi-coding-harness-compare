@@ -177,7 +177,7 @@ class RunnerEvidenceTests(unittest.IsolatedAsyncioTestCase):
         self.assertRegex(commands[-1], r"/evidence/lanes/copy-\d+/acceptance/test_behavior\.py ")
         self.assertIn("--junitxml=", commands[0])
         self.assertEqual(check["command"], plan.checks[0].command)
-        self.assertEqual(result["environment"]["evaluator_version"], "11")
+        self.assertEqual(result["environment"]["evaluator_version"], "12")
 
     async def test_genuine_assertion_failure_retains_junit_cases_and_failed_status(self):
         result, _ = await self.run_check(self.plan(), 1,

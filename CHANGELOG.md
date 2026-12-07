@@ -1,5 +1,56 @@
 # Changelog
 
+## v1.6.0 — 2026-12-07
+
+For full details see [docs/releases/v1.6.0.md](docs/releases/v1.6.0.md).
+
+### Added
+
+- **End-to-end first, in both test coverage modes.** Every test proposal starts with end-to-end scenarios
+  (`end_to_end` on a scenario, an **End-to-end** badge in Review tests): a clean start of a fresh copy of the
+  delivered files with its documented install and start command, as its user runs it on this Mac, and the
+  primary user journeys through the running program's public interface, substituting only external services
+  at their network boundary. A planner proposal needs at least one; an in-process test is never end-to-end.
+- **Browser checks, only with consent.** An **Allow browser checks** box beside Approve in Review tests
+  downloads Playwright's Chromium headless shell (about 200 MB) once to `.arena/browser/`, never into the
+  repository (`arena/browser.py`); the consent is recorded with that approval. End-to-end checks of web pages
+  then click through them with Playwright in that browser, inside the check's sandbox with one added
+  allowance (Chromium's own rendezvous service); test-stage turns on this Mac get the same browser. Without
+  consent, checks drive web pages over HTTP, and the prompts say which way. Recorded as `browser` in each
+  check's environment.
+
+### Changed
+
+- **End-to-end scenarios weigh at least as much as all other acceptance scenarios together**, in Accuracy and
+  in the acceptance test group (`max(1, N/E)`), so an app that does not start as delivered cannot score close
+  to one that does.
+- **Harness test-stage instructions for end-to-end checks** (`MANDATORY_TEST`): copy the workspace without its
+  prepared environment, start the program as a separate process with the documented command, wait for it
+  through its real interface, fail rather than skip when it does not start, and tear down its process group.
+  A fix turn for a failing end-to-end check asks for the program or project setup to be fixed, not the test.
+- **The test agent review rates an end-to-end scenario 1 only** when its test starts the delivered program that
+  way; an in-process test, a prepared environment or another start command rate at most 0.5.
+- **Installs and checks use the Python this Mac would use.** Each uv project is installed and checked with a
+  uv-managed interpreter of the implementation, version and architecture that this Mac's `uv python find`
+  picks for it from the shell that ran `start` (`arena/developer_python.py`, `UV_PYTHON`). A project that does
+  not pin a Python and cannot install with, for example, an active conda environment's x86_64 Python now fails
+  as it does on this Mac, with a line naming that Python. Recorded as `developer_python` in
+  `package_preparation`. `EVALUATOR_VERSION` 12, `private_environment_version` 8.
+- **A browser the check sandbox would not start is an environment gap, not scored** (for example a test that
+  launches the Mac's own Chrome), instead of a scored failure that stopped every fix round.
+
+### Fixed
+
+- **The project folder now gets the code that was evaluated.** After the test stage, `publish_output` copied
+  the development snapshot again, so fixes made in fix turns (for example dependency pins that made an app
+  start on this Mac) never reached `claude/`, `codex/` or `copilot/`, which kept code that failed as the first
+  round did. It now publishes the tested snapshot and keeps the replaced copy in `.mchc/history/`; the marker
+  and the UI say when the copy is the tested code.
+- **The test agent review received none of the tests a harness wrote in its test stage**: it read the
+  manifest's test files from the development snapshot, which predates them, so every scenario rated 0.5 or 0
+  whatever the tests did, and comparisons scored nearly alike. It now reads them from the tested snapshot and
+  marks a listed file that is missing.
+
 ## v1.5.0 — 2026-12-07
 
 For full details see [docs/releases/v1.5.0.md](docs/releases/v1.5.0.md).

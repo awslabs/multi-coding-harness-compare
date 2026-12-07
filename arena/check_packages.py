@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .isolation import EXCLUDED, copy_tree, make_writable, remove_tree
+from . import developer_python
 
 
 @dataclass(frozen=True)
@@ -57,8 +58,16 @@ HANDLERS = (
 SCRATCH = "package-preparation"
 
 
-def package_environment(home, online):
-    """Where uv and npm keep what a project's install downloads, shared by its install and checks."""
+def package_environment(home, online, uv_python=None):
+    """Where uv and npm keep what a project's install downloads, shared by its install and checks.
+
+    uv_python, when provided, is a uv Python request string such as
+    "cpython-3.13.5-macos-x86_64-none" that pins the exact interpreter to match
+    what `uv python find` would choose on the developer's Mac. UV_PYTHON_PREFERENCE
+    stays "system" so that an already-downloaded interpreter is used without
+    re-downloading; with an explicit request the preference only matters when two
+    interpreters tie on version and arch (rare).
+    """
     home = Path(home)
     env = {"UV_CACHE_DIR": str(home / ".cache/uv"),
            "UV_PYTHON_INSTALL_DIR": str(home / ".local/share/uv/python"),
@@ -70,6 +79,9 @@ def package_environment(home, online):
            "npm_config_cache": str(home / ".npm"),
            "npm_config_update_notifier": "false", "npm_config_fund": "false",
            "npm_config_audit": "false"}
+    if uv_python:
+        # Pin the interpreter uv would select on this Mac for this project.
+        env["UV_PYTHON"] = uv_python
     if not online:
         # Fail at once with the package manager's own offline message, not after retries.
         env.update(UV_OFFLINE="1", npm_config_offline="true")
@@ -157,12 +169,23 @@ async def _install(native, name, root, scratch, handler, relative, lock, seconds
     entry = {"manager": handler.manager, "project": relative or ".", "lockfile": lock, "attempts": []}
     if not shutil.which(handler.tool):
         return {**entry, "status": "unavailable", "reason": f"{handler.tool} is not installed on this Mac"}
+
+    # Discover which Python the developer's Mac would use for this project so the
+    # sandboxed install reproduces the same interpreter choice (uv project only).
+    uv_python = None
+    if handler.manager == "uv":
+        dp = await asyncio.to_thread(developer_python.discover, scratch / relative)
+        entry["developer_python"] = dp
+        if dp.get("status") == "ok":
+            uv_python = dp["request"]
+
     log = ""
     for command in handler.locked if lock else handler.unlocked:
         started = time.monotonic()
         try:
             code, out, err = await native.prepare_project(name, root, scratch, scratch / relative,
-                                                          command, seconds, cancellation)
+                                                          command, seconds, cancellation,
+                                                          uv_python=uv_python)
         except TimeoutError:
             entry["attempts"].append({"command": command, "exit_code": None, "seconds": seconds,
                                       "log": f"did not finish within {seconds} s"})
@@ -174,17 +197,24 @@ async def _install(native, name, root, scratch, handler, relative, lock, seconds
         if code == 0:
             return {**entry, "status": "prepared"}
     # No network while installing is this Mac's gap; an install that fails online is the project's.
+    reason = _first_error(log)
+    dp = entry.get("developer_python", {})
+    fl = developer_python.failure_line(dp) if dp.get("status") == "ok" else ""
+    if fl:
+        reason = reason + "\n" + fl
     return {**entry, "status": "unavailable" if _NETWORK.search(log) else "failed",
-            "reason": _first_error(log)}
+            "reason": reason}
 
 
 async def _install_into(native, name, root, checkout, entry, seconds, cancellation):
     """Install a prepared project into the checkout, offline, with the command that installed it."""
     command = entry["attempts"][-1]["command"]
+    uv_python = (entry.get("developer_python") or {}).get("request") if entry.get("manager") == "uv" else None
     started = time.monotonic()
     try:
         code, out, err = await native.prepare_project(name, root, checkout, checkout / entry["project"],
-                                                      command, seconds, cancellation, online=False)
+                                                      command, seconds, cancellation, online=False,
+                                                      uv_python=uv_python)
     except TimeoutError:
         entry["checkout"] = {"command": command, "exit_code": None, "seconds": seconds,
                              "log": f"did not finish within {seconds} s"}
@@ -246,9 +276,11 @@ async def install_into_copy(native, name, root, copy, preparation, seconds, canc
             make_writable(venv)
             remove_tree(venv)
         command = entry["checkout"]["command"]
+        uv_python = (entry.get("developer_python") or {}).get("request")
         try:
             code, out, err = await native.prepare_project(name, root, Path(copy), project, command, seconds,
-                                                          cancellation, online=False, private=Path(copy).parent)
+                                                          cancellation, online=False, private=Path(copy).parent,
+                                                          uv_python=uv_python)
         except TimeoutError:
             return f"`{command}` did not finish offline in this check's copy within {seconds} s (setup_seconds)"
         if code:

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import json
 
+from .browser import instructions as browser_instructions
 from .participants import addressed_to
 
 TEMPLATE_VERSION = "mandatory-2"
@@ -68,11 +69,37 @@ implementation.
 
 That re-run uses a fresh copy of your workspace on the user's Mac, with no network and no
 credentials. Before it, each uv project (uv.lock or pyproject.toml) and npm project
-(package-lock.json or package.json) is installed once with its own uv sync or npm ci, so a
-check command may use uv run, uv sync, uvx, npm ci, npm test or npx; requirements.txt
-packages install with pip. Do not rely on other tools from your own machine, on network
-services or on credentials in a check. {local_services} In Python and Node, a server bound to
-port 0 gets a free port from that range in the re-run.
+(package-lock.json or package.json) is installed once with its own uv sync or npm ci — using
+the Python interpreter uv would select for the project on the user's Mac (same version and
+architecture), not the one in your environment, so pin what the project needs (.python-version
+or requires-python) for the documented start command to work from a fresh clone. A check
+command may use uv run, uv sync, uvx, npm ci, npm test or npx; requirements.txt packages
+install with pip. Do not rely on other tools from your own machine, on network services or on
+credentials in a check. {local_services} In Python and Node, a server bound to port 0 gets a
+free port from that range in the re-run.
+
+END-TO-END SCENARIOS: for every scenario marked end_to_end, follow these rules in its check.
+- Copy the workspace to a temporary directory, excluding .venv, node_modules, build output,
+  caches, and generated state. Start the program there as a separate OS process
+  (start_new_session=True) with exactly the command the specification names (e.g.
+  uv run python main.py). Never add --python or set VIRTUAL_ENV or UV_PYTHON yourself (the
+  re-run already selects the user's interpreter); never put the workspace on PYTHONPATH, reuse
+  the workspace .venv or import application modules into the test process. uv run / npm ci
+  install offline from the caches in the re-run.
+- Give the child only what the scenario needs: a port from ARENA_PORTS or the allowed range
+  (via PORT if the program reads it), synthetic credential/config files in a temp dir, and the
+  address of any external-service fake.
+- Wait for readiness through the real interface (up to 120 s; fail immediately if the process
+  exits first; include the tail of stdout/stderr in the failure message).
+- Drive and assert only through the public interface; check final observable outcomes. For
+  web pages follow BROWSER CHECKS above: with no browser provided, load each page over HTTP,
+  check its visible text, and perform each control's action by requesting what that control
+  requests (its form action, or the endpoint its script calls, read from the served page).
+  Substitute only external services at their network boundary: a loopback fake on an allowed
+  port the program is pointed at through its own configuration, or a sitecustomize module on
+  the CHILD's PYTHONPATH only.
+- Always terminate the whole process group in a finally block (os.killpg). A startup failure
+  must FAIL the check — never skip or xfail.
 
 Manifest schema (.mchc-tests.json at workspace root):
 {
@@ -218,6 +245,7 @@ def _write_tests_prompt(task: dict, approved_review: dict | None) -> str:
             "id": case["id"],
             "title": case["title"],
             "group": case.get("group", "acceptance"),
+            "end_to_end": bool(case.get("end_to_end")),
             "steps": case.get("steps", []),
             "expected_result": case.get("expected_result", ""),
             "test_data": case.get("test_data", ""),
@@ -246,6 +274,8 @@ def _write_tests_prompt(task: dict, approved_review: dict | None) -> str:
     return (
         intro
         + _plugin_block(task)
+        + "\n\n"
+        + browser_instructions((approved_review or {}).get("browser"))
         + "\n\n"
         + json.dumps(test_specification, ensure_ascii=False, indent=2)
         + "\n\n"
@@ -294,16 +324,25 @@ def fix_tests_prompt(task: dict, approved_review: dict | None,
     If it changes a locked test file the application will restore it and record a violation.
     """
     proposal = (approved_review or {}).get("proposal") or {}
-    # Build scenario id/title lookup
-    scenarios_by_id = {c["id"]: c["title"] for c in proposal.get("test_cases", [])}
+    # Build scenario lookup including end_to_end flag for each case.
+    scenarios_by_id = {
+        c["id"]: {"title": c["title"], "end_to_end": bool(c.get("end_to_end"))}
+        for c in proposal.get("test_cases", [])
+    }
     check_summaries = []
+    has_e2e_failure = False
     for check in failing_checks:
         scenario_id = check.get("scenario_id", "")
-        scenario_title = scenarios_by_id.get(scenario_id, scenario_id)
+        scenario_info = scenarios_by_id.get(scenario_id, {})
+        scenario_title = scenario_info.get("title", scenario_id)
+        end_to_end = scenario_info.get("end_to_end", False)
+        if end_to_end:
+            has_e2e_failure = True
         summary = {
             "check_id": check.get("id"),
             "scenario_id": scenario_id,
             "scenario_title": scenario_title,
+            "end_to_end": end_to_end,
             "command": check.get("command"),
             "exit_code": check.get("exit_code"),
             "counts": check.get("counts"),
@@ -317,6 +356,14 @@ def fix_tests_prompt(task: dict, approved_review: dict | None,
         "The test files are LOCKED — if you change or delete a locked file, the application "
         "will restore it from the lock and record a violation."
     )
+    # When an end-to-end check fails, guide the harness toward fixing the program, not the test.
+    e2e_note = (
+        "\n\nEND-TO-END NOTE: one or more failing checks are end-to-end scenarios. The test "
+        "verifies that the program starts and completes a user journey the way a user runs it. "
+        "Fix the implementation or project setup (dependencies, interpreter pin, start command), "
+        "not the test."
+        if has_e2e_failure else ""
+    )
     locked_block = "\n".join(f"  {p}" for p in sorted(locked_paths))
     test_specification = {
         "original_task": task["prompt"],
@@ -325,6 +372,7 @@ def fix_tests_prompt(task: dict, approved_review: dict | None,
     }
     return (
         intro
+        + e2e_note
         + "\n\nFAILING CHECKS:\n"
         + json.dumps(check_summaries, ensure_ascii=False, indent=2)
         + "\n\nLOCKED TEST FILES (do not change these):\n"

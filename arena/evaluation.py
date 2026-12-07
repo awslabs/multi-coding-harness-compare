@@ -24,6 +24,7 @@ from strands_evals.evaluators import Evaluator, OutputEvaluator
 from strands_evals.types import EvaluationData, EvaluationOutput
 
 from .check_packages import install_into_copy, package_failure, prepare_packages
+from .browser import installed as installed_browser, summary as browser_summary
 from .config import Config
 from .judge_input import (CACHES as JUDGE_CACHES, MINIMUM_VIEW as MINIMUM_JUDGE_VIEW, judge_view, overflow as judge_input_overflow,
                           shrink as shrink_judge_view, size as judge_input_size)
@@ -32,7 +33,7 @@ from .isolation import copy_tree, make_writable, manifest, remove_tree, tree_has
 from .loopback import check_lane
 
 RUBRIC_VERSION = "implementation-rubric-1"
-EVALUATOR_VERSION = "11"
+EVALUATOR_VERSION = "12"
 GROUP_WEIGHTS = {"acceptance": .50, "regression": .25, "candidate": .10, "project": .15}
 # Transport-level stall guard for the planner, not a planning budget: see judge_model.
 PLANNING_STALL_SECONDS = 900
@@ -64,6 +65,9 @@ class Criterion(BaseModel):
     weight: float = Field(default=1, gt=0)
     critical: bool = True
     check_ids: list[str] = Field(default_factory=list)
+    # True when this criterion maps to an end-to-end acceptance scenario.
+    # Defaults to False so old plans validate without the field.
+    end_to_end: bool = False
 
 
 class Check(BaseModel):
@@ -92,6 +96,9 @@ class Plan(BaseModel):
     source: str = "user"
     rubric_version: str = RUBRIC_VERSION
     group_weights: dict[str, float] = Field(default_factory=lambda: GROUP_WEIGHTS.copy())
+    # The human approved these tests with browser checks: a check may launch the headless
+    # browser installed for them (arena/browser.py). Without it no browser exists for checks.
+    browser_checks: bool = False
 
     @model_validator(mode="after")
     def validate_links(self):
@@ -120,6 +127,26 @@ class Plan(BaseModel):
         if any(c.mandatory and not c.scored for c in self.checks):
             raise ValueError("Supplemental checks cannot be mandatory")
         return self
+
+
+# A browser that could not start in the check's sandbox: one the sandbox may not read (the
+# Mac's own Chrome), Chromium refused its rendezvous service, or a Playwright browser that is not
+# installed. Matched per line with a browser named, so another library the sandbox refused is not.
+_BROWSER_NAMED = re.compile(r"chrom(e|ium)|headless[ _-]?shell|msedge|firefox|webkit|safari|"
+                            r"BrowserType\.launch|DevTools", re.I)
+_BROWSER_REFUSAL = re.compile(r"file system sandbox blocked open\(\)|MachPortRendezvousServer.*Permission denied"
+                              r"|BrowserType\.launch: Executable doesn't exist", re.I)
+BROWSER_GAP = ("No browser could start in the evaluation sandbox: browser checks were not approved for these "
+               "tests, or the check started a browser other than the one provided. This is a gap in the "
+               "evaluation environment, not the implementation's failure.")
+
+
+def browser_refused(log: str) -> str | None:
+    """BROWSER_GAP when the log shows a browser that the check's sandbox would not start."""
+    for line in log.splitlines():
+        if _BROWSER_REFUSAL.search(line) and _BROWSER_NAMED.search(line):
+            return BROWSER_GAP
+    return None
 
 
 def _without_file_discovery(command_text: str) -> str:
@@ -720,6 +747,7 @@ class CandidateTestRunner:
         from .native_sandbox import Native, discard_private_tmp
         native_runtime, runtime_info = Native(self.config), {}
         setup_failed, setup_error_msg = False, ""
+        browser_info = None
         try:
             runtime_info = await native_runtime.check()
             from .check_python import prepare_check_python, plan_python_dependencies
@@ -731,6 +759,9 @@ class CandidateTestRunner:
             runtime_info["package_preparation"] = await prepare_packages(
                 native_runtime, evidence_dir, snapshot, [c.command for c in plan.checks],
                 self.config.setup_seconds, cancellation, checkout=template_execution)
+            # A browser only for tests approved with browser checks, and only one installed then.
+            browser_info = installed_browser(self.config) if plan.browser_checks else None
+            runtime_info["browser"] = browser_summary(browser_info, plan.browser_checks)
             preparation = runtime_info["python_preparation"]
             tools = dependencies["tools"]
             bootstrap = ""
@@ -793,6 +824,15 @@ class CandidateTestRunner:
         # costs most of a copy's time.
         rebuilt = [template_execution / entry["project"] / ".venv" for entry in preparation
                    if entry.get("manager") == "uv" and entry.get("status") == "prepared"]
+        # When all uv projects share one developer-Python request, pass it to checks so uv uses
+        # the same interpreter that installed them. Differing requests (unusual) are left unset.
+        _uv_requests = {
+            entry["developer_python"]["request"]
+            for entry in preparation
+            if entry.get("manager") == "uv"
+            and (entry.get("developer_python") or {}).get("status") == "ok"
+        }
+        common_uv_python = _uv_requests.pop() if len(_uv_requests) == 1 else None
         # Every check runs alone when only one may run at a time; then nothing is confirmed.
         alone = self.config.check_parallelism == 1
 
@@ -822,6 +862,9 @@ class CandidateTestRunner:
             if re.search(r"^sandbox-exec:", log, re.M):
                 fields.update(status="infrastructure_error",
                               classification="The native evaluation sandbox could not start")
+            refused = browser_refused(log) if exit_code != 0 else None
+            if refused and fields["status"] != "infrastructure_error":
+                fields.update(status="infrastructure_error", classification=refused)
             if ("pip install" in check.command and exit_code != 0
                     and (runtime_info.get("python_preparation", {}).get("wheel_download") or {}).get("exit_code")):
                 fields.update(status="infrastructure_error",
@@ -967,7 +1010,8 @@ class CandidateTestRunner:
                         fields["loopback_ports"] = f"{lane.low}-{lane.high}"
                         exit_code, stdout, stderr = await native_runtime.execute_check(
                             f"{base_name}-{index}-{number}", copy, lane_acceptance, regression,
-                            fields["resolved_command"], cancellation, lane=lane, root=evidence_dir)
+                            fields["resolved_command"], cancellation, lane=lane, root=evidence_dir,
+                            uv_python=common_uv_python, browser=browser_info)
                         grade(fields, check, prepared, exit_code, stdout + "\n" + stderr, copy, lane_acceptance)
             except TimeoutError:
                 fields.update(status="infrastructure_error", log="Check time limit exceeded")

@@ -12,6 +12,7 @@ import time
 import traceback
 from pathlib import Path
 
+from . import browser
 from .bridge import atomic_json
 from .config import Config
 from .evaluation import (EVALUATOR_VERSION, CandidateTestRunner, Plan, default_plan, evaluate_candidate,
@@ -86,6 +87,29 @@ def _compute_implementation_diff(
                                           fromfile=f"a/{rel_str}", tofile=f"b/{rel_str}"):
             diffs.append(chunk)
     return "".join(diffs) if diffs else None
+
+
+def _reviewed_test_files(run: dict, manifest: dict) -> dict[str, str]:
+    """The manifest's test files as the re-run saw them, for the test agent review.
+
+    The harness writes its tests during the test stage, so they exist in the tested
+    snapshot only; the development snapshot holds at most the candidate's earlier tests.
+    A listed file that cannot be read is reported as such rather than left out, so the
+    review does not mistake it for content the application withheld.
+    """
+    artifacts = run.get("artifacts") or {}
+    root = Path(artifacts.get("test_snapshot") or artifacts["snapshot"]).resolve()
+    contents = {}
+    for rel in manifest.get("test_files") or []:
+        path = (root / rel).resolve()
+        if not path.is_relative_to(root):
+            contents[rel] = "[not reviewed: the path leaves the tested snapshot]"
+            continue
+        try:
+            contents[rel] = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            contents[rel] = "[missing: this file is not in the tested snapshot]"
+    return contents
 
 
 def _format_approved_spec(approved_review: dict) -> str:
@@ -1657,6 +1681,23 @@ class Worker:
                     "test-file restoration is unavailable for this resumed stage."
                 )
 
+        # Browser checks: a headless browser only when the human approved these tests with
+        # them, installed once on this Mac (arena/browser.py). Test-stage turns on this Mac and
+        # the re-run's checks get it; the prompts say which way to drive web pages.
+        browser_approved = bool(approved_review.get("browser_checks"))
+        browser_record = None
+        if browser_approved:
+            self.store.event(id_, "browser_preparing", {}, run_id)
+            browser_record = await asyncio.to_thread(browser.ensure, self.config)
+        browser_view = browser.summary(browser_record, browser_approved)
+        self.store.update("run", run_id, test_browser=(
+            browser_record if browser_record and browser_record.get("status") == "available" else None))
+        stage_entry["browser"] = browser_view
+        if browser_approved:
+            self.store.event(id_, "browser_prepared", browser_view, run_id)
+        approved_review = {**approved_review, "browser": browser_view}
+        task_spec = {**task_spec, "approved_test_review": approved_review}
+
         _persist_stage()
 
         # ── Fix loop ───────────────────────────────────────────────────────────
@@ -1968,6 +2009,8 @@ class Worker:
             review_coverage = getattr(plan, "review_coverage", None) or {}
             approved_scenarios = {tc["id"]: tc.get("title", tc.get("description", ""))
                                   for tc in (approved_review.get("proposal") or {}).get("test_cases", [])}
+            end_to_end = {tc["id"] for tc in (approved_review.get("proposal") or {}).get("test_cases", [])
+                          if tc.get("end_to_end")}
             for scenario_id, check_ids in review_coverage.items():
                 for cid in (check_ids or []):
                     check_to_scenario[cid] = (scenario_id, approved_scenarios.get(scenario_id, ""))
@@ -1977,12 +2020,13 @@ class Worker:
                 s_id, s_title = check_to_scenario.get(cid, ("?", ""))
                 failing_checks.append({
                     "id": cid, "scenario_id": s_id, "scenario_title": s_title,
+                    "end_to_end": s_id in end_to_end,
                     "command": c_item.get("command"), "exit_code": c_item.get("exit_code"),
                     "counts": c_item.get("counts"),
                     "log_tail": bounded_log_tail(c_item.get("log") or ""),
                 })
             fix_feedback = format_fix_feedback(
-                failing_checks, list(lock_file_paths), round_num + 1, fix_rounds)
+                failing_checks, list(lock_file_paths), round_num + 1, fix_rounds, browser=browser_view)
             # W3: prepend violation notice when locked files were modified
             if round_violations:
                 violation_notice = " ".join(
@@ -2126,14 +2170,7 @@ class Worker:
             incomplete_reason = None
             try:
                 manifest_d = test_info.get("manifest") or {}
-                snap_now = Path(run_now["artifacts"]["snapshot"])
-                test_file_contents = {}
-                for rel in (manifest_d.get("test_files") or []):
-                    try:
-                        test_file_contents[rel] = (snap_now / rel).read_text(
-                            encoding="utf-8", errors="replace")
-                    except OSError:
-                        pass
+                test_file_contents = _reviewed_test_files(run_now, manifest_d)
                 review_result = await review_harness_tests(
                     full_task_spec, review, manifest_d,
                     test_file_contents, test_info.get("verified_results") or {},
@@ -2349,14 +2386,7 @@ class Worker:
                             incomplete_reason = None
                             try:
                                 manifest_d = test_info.get("manifest") or {}
-                                snap_now = Path(run_now["artifacts"]["snapshot"])
-                                test_file_contents = {}
-                                for rel in (manifest_d.get("test_files") or []):
-                                    try:
-                                        test_file_contents[rel] = (snap_now / rel).read_text(
-                                            encoding="utf-8", errors="replace")
-                                    except OSError:
-                                        pass
+                                test_file_contents = _reviewed_test_files(run_now, manifest_d)
                                 approved_tr = task_spec.get("approved_test_review") or {}
                                 review_result = await review_harness_tests(
                                     task_spec, approved_tr, manifest_d,

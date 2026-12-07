@@ -21,7 +21,8 @@ def real_proposal(**overrides):
         test_cases=[TestScenario(id="ACC-CURRENT", title="Current conditions for a city name",
             steps=["Run the CLI with 'weather in Boston right now'."],
             expected_result="Temperature, humidity and wind appear for Boston.",
-            test_data="Controlled geocoding and forecast fixtures"),
+            test_data="Controlled geocoding and forecast fixtures",
+            end_to_end=True),
             TestScenario(id="ACC-FORECAST", title="Seven day forecast for a zipcode",
             steps=["Run the CLI with 'week forecast for 01746'."],
             expected_result="Seven dated rows with high, low and precipitation chance.",
@@ -31,10 +32,15 @@ def real_proposal(**overrides):
 
 
 def filler_proposal():
-    """The exact shape the planner produced: real questions, empty scenarios."""
+    """The exact shape the planner produced: real questions, empty scenarios.
+
+    end_to_end=True lets Pydantic accept the proposal; filler content is detected
+    separately by proposal_content_issues (which checks field values, not the flag).
+    """
     return FocusedTestProposal(summary="placeholder",
         test_cases=[TestScenario(id="placeholder", title="placeholder", steps=["placeholder"],
-                                 expected_result="placeholder", test_data="placeholder")],
+                                 expected_result="placeholder", test_data="placeholder",
+                                 end_to_end=True)],
         questions=[ReviewQuestion(id="Q1", question="Which model id?",
                                   suggested_answer="ACC-SDK-WIRING proves construction")],
         assumptions=["ACC-SDK-WIRING covers the real BedrockModel constructor."])
@@ -197,7 +203,8 @@ class ApprovalGuardTests(unittest.TestCase):
             test_cases=[TestScenario(id="none", title="none",
                 steps=["Run the supplied check: python none.py"],
                 expected_result="The supplied check completes successfully.",
-                test_data="Use the supplied validation files.")])
+                test_data="Use the supplied validation files.",
+                end_to_end=True)])
         self.assertTrue(proposal_content_issues(supplied))
         comparison = self.w.store.get("comparison", self.id)
         review = {**comparison["test_review"], "status": "awaiting_review",
@@ -229,7 +236,7 @@ class ApprovalGuardTests(unittest.TestCase):
         supplied = {**self.w.store.get("comparison", self.id)["test_review"],
                     "proposal": FocusedTestProposal(summary="Supplied", test_cases=[TestScenario(
                         id="none", title="none", steps=["Run it"], expected_result="Exit zero",
-                        test_data="Supplied files")]).model_dump(),
+                        test_data="Supplied files", end_to_end=True)]).model_dump(),
                     "supplied_plan_sha256": "b" * 64}
         review = new_review(self.w.store.get("comparison", self.id), supplied, "Cover errors.")
         self.assertEqual(review["previous_proposal"]["test_cases"][0]["id"], "none")
